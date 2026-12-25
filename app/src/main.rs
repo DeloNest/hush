@@ -1,12 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod engine;
-mod protect;
-mod system;
 mod update;
-mod audit;
-mod sigdb;
-mod rules;
-mod watch;
 
 use hush::{clean, diag, throttle, tweaks, util::*};
 use std::path::PathBuf;
@@ -31,10 +25,8 @@ use tauri_plugin_notification::NotificationExt;
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Settings {
-    /// Start game mode by itself when a game starts.
     pub auto: bool,
     pub power: bool,
-    /// Also raise the power mode on battery.
     pub battery: bool,
     pub throttle: bool,
     pub cats: Vec<String>,
@@ -42,24 +34,26 @@ pub struct Settings {
     pub notify: bool,
     pub background: bool,
     pub theme: String,
-    /// Daily: old temporary files, crash reports, and Recycle Bin items older than 30 days.
     pub clean_auto: bool,
-    /// Scan new files in protected folders as they arrive.
-    pub watch: bool,
-    /// Move files Defender confirms as malicious to the quarantine.
-    pub auto_quarantine: bool,
-    /// Lock new unsigned programs downloaded from the internet so they only run isolated.
-    pub auto_isolate: bool,
-    /// Install updates by themselves when the window is closed, nobody is playing and nothing runs isolated.
     pub auto_update: bool,
-    /// The first-run scan was done (or skipped).
-    pub setup: bool,
-    /// Programs the user chose to ease while playing, beyond the categories (lower-case exe names).
     pub extra: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { auto: true, power: true, battery: false, throttle: true, cats: vec!["browsers".into(), "sync".into(), "updaters".into()], suggest: true, notify: true, background: true, theme: "system".into(), clean_auto: false, watch: true, auto_quarantine: true, auto_isolate: true, auto_update: true, setup: false, extra: vec![] }
+        Self {
+            auto: true,
+            power: true,
+            battery: false,
+            throttle: true,
+            cats: vec!["browsers".into(), "sync".into(), "updaters".into()],
+            suggest: true,
+            notify: true,
+            background: true,
+            theme: "system".into(),
+            clean_auto: false,
+            auto_update: true,
+            extra: vec![],
+        }
     }
 }
 
@@ -79,12 +73,46 @@ pub struct GameList {
     pub dismissed: Vec<String>,
 }
 
-/// %LOCALAPPDATA%\\HisnHush: this app's own settings, scan results and activity. Games stay
-/// in Hush's folder and the quarantine in Hisn's, so both carry over as they are.
+/// %LOCALAPPDATA%\\Hush: Hush's own settings, games, journal, profiles, tweaks, clean log, and tools.
 pub fn appdir() -> Res<PathBuf> {
-    let d = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA is not set")?).join("HisnHush");
-    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
-    Ok(d)
+    state()
+}
+
+/// On first run after splitting from HisnHush, COPY (never move or delete) game settings,
+/// clean.json, and tools/ from %LOCALAPPDATA%\\HisnHush into %LOCALAPPDATA%\\Hush.
+fn migrate_from_merged() {
+    let Ok(dst) = appdir() else { return };
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return };
+    let src = local.join("HisnHush");
+    if !src.is_dir() {
+        return;
+    }
+    let dst_settings = dst.join("settings.json");
+    let src_settings = src.join("settings.json");
+    if !dst_settings.exists() && src_settings.is_file() {
+        if let Ok(s) = load_json::<Settings>(&src_settings) {
+            let _ = save_json(&dst_settings, &s);
+        }
+    }
+    let dst_clean = dst.join("clean.json");
+    let src_clean = src.join("clean.json");
+    if !dst_clean.exists() && src_clean.is_file() {
+        let _ = fs::copy(&src_clean, &dst_clean);
+    }
+    let src_tools = src.join("tools");
+    let dst_tools = dst.join("tools");
+    if src_tools.is_dir() {
+        let _ = fs::create_dir_all(&dst_tools);
+        for e in fs::read_dir(&src_tools).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_file() {
+                let target = dst_tools.join(e.file_name());
+                if !target.exists() {
+                    let _ = fs::copy(&p, &target);
+                }
+            }
+        }
+    }
 }
 pub fn settings() -> Settings {
     appdir().and_then(|d| load_json(&d.join("settings.json"))).unwrap_or_default()
@@ -175,9 +203,6 @@ struct Snapshot {
     library: usize,
     suggested: Vec<Custom>,
     perf: Option<engine::PerfView>,
-    #[serde(flatten)]
-    protect: protect::View,
-    system: system::View,
     update: Option<update::View>,
 }
 
@@ -209,8 +234,6 @@ fn snapshot(app: AppHandle) -> Res<Snapshot> {
         library: e.lib.lock().unwrap().games.len(),
         suggested: list().suggested,
         perf: if st.j.active { e.perf.lock().unwrap().view.clone() } else { None },
-        protect: protect::view(&app)?,
-        system: system::view(),
         update: update::view(&app),
     };
     Ok(snap)
@@ -513,6 +536,26 @@ struct BoostToolsStatus {
 }
 
 #[tauri::command(async)]
+fn hw_probe() -> hush::ipc::HardwareProbeReport {
+    hush::ipc::HardwareProbeReport {
+        nvapi: hush::nvapi::probe(),
+        pawnio: hush::pawnio::probe(),
+        helper_elevated: false,
+    }
+}
+
+#[tauri::command(async)]
+fn reveal(path: String) -> Res<()> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err("المسار غير موجود.".into());
+    }
+    let explorer = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?).join("explorer.exe");
+    Command::new(explorer).arg(&p).spawn().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[tauri::command(async)]
 fn boost_tools_status() -> BoostToolsStatus {
     let tools_dir = appdir()
         .map(|d| {
@@ -683,7 +726,6 @@ fn save_settings(app: AppHandle, value: Settings, autostart: bool) -> Res<()> {
         let _l = lock();
         save_json(&appdir()?.join("settings.json"), &v)?;
     }
-    protect::rewatch(&app);
     let m = app.autolaunch();
     if m.is_enabled().unwrap_or(false) != autostart {
         if autostart { m.enable() } else { m.disable() }.map_err(|e| e.to_string())?;
@@ -734,27 +776,16 @@ fn main() {
     // A small helper process that returns the user to their desktop if the app crashes
     // while an isolated program has its own screen.
     let args: Vec<String> = std::env::args().collect();
-    if args.get(1).is_some_and(|a| a == "--guard") {
-        if let Some(p) = args.get(2).and_then(|p| p.parse().ok()) {
-            hisn::screen::guard(p);
-        }
-        return;
-    }
     if args.get(1).is_some_and(|a| a == "--boost-watchdog") {
         if let Some(p) = args.get(2).and_then(|p| p.parse().ok()) {
             hush::watchdog::run(p);
         }
         return;
     }
+    migrate_from_merged();
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
-            if args.iter().any(|a| a == "--scan") {
-                system::sys_scan(app.clone());
-            } else if args.iter().any(|a| a == "--isolate") {
-                system::isolate_arg(app, &args);
-            } else {
-                show(app)
-            }
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            show(app)
         }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -762,25 +793,22 @@ fn main() {
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec!["--background"])))
         .manage(engine::Engine::default())
         .manage(TrayItem(Mutex::new(None)))
-        .manage(protect::Core::default())
         .manage(update::Updates::default())
         .manage(ArtCache(Mutex::new(Default::default())))
         .manage(SensorsState(Mutex::new(hush::sensors::SensorHub::new())))
         .invoke_handler(tauri::generate_handler![
-            snapshot, boost, prog_icon, games, game_add, game_play, game_art, game_hide, game_reveal, game_remove, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, events, save_settings, clean_status, clean_run, live_telemetry,
-            protect::defender, protect::defender_update, protect::allowed_threats, protect::reveal, protect::open_security,
-            protect::programs, protect::set_perm, protect::launch, protect::stop, protect::enter_screen, protect::q_restore, protect::q_delete, protect::q_add, protect::containers_clean, protect::prog_add, protect::prog_remove, protect::zones, protect::zone_add, protect::zone_remove, system::sys_scan, system::sys_trust, system::sys_restart_isolated, system::sys_disable_startup, system::sys_unlock, sigdb::sigdb_update, update::update_check, update::update_install
+            snapshot, boost, prog_icon, games, game_add, game_play, game_art, game_hide, game_reveal, game_remove, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, reveal, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
         ])
         .setup(|app| {
             let h = app.handle().clone();
-            let open = MenuItem::with_id(app, "open", "فتح حصن", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", "فتح Hush", true, None::<&str>)?;
             let toggle = MenuItem::with_id(app, "toggle", "تفعيل وضع اللعب الآن", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "إنهاء حصن وإيقاف البرامج المعزولة", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "إنهاء Hush", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &toggle, &quit])?;
             *app.state::<TrayItem>().0.lock().unwrap() = Some(toggle);
             TrayIconBuilder::with_id("hush")
                 .icon(app.default_window_icon().ok_or("missing icon")?.clone())
-                .tooltip("حصن")
+                .tooltip("Hush")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, e| match e.id.as_ref() {
@@ -808,13 +836,9 @@ fn main() {
             engine::recover(&h);
             engine::library(&h, true);
             engine::run(h.clone());
-            protect::rewatch(&h);
-            system::startup_sweep(h.clone());
-            system::register_menu();
             update::start(h.clone());
             let args: Vec<String> = std::env::args().collect();
-            system::isolate_arg(&h, &args);
-            if !args.iter().any(|a| a == "--background" || a == "--isolate") {
+            if !args.iter().any(|a| a == "--background") {
                 show(&h);
             }
             Ok(())
@@ -822,11 +846,8 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("failed to start")
         .run(|app, e| match e {
-            // Closing the window frees the web view; the small monitor keeps running.
             RunEvent::ExitRequested { api, .. } => {
-                // A running isolated program depends on the app, so closing never kills it silently.
-                let keep = settings().background || app.state::<protect::Core>().containers_running();
-                if keep && !QUITTING.load(Ordering::Relaxed) {
+                if settings().background && !QUITTING.load(Ordering::Relaxed) {
                     api.prevent_exit();
                 }
             }

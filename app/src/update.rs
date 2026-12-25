@@ -58,9 +58,6 @@ async fn install(app: &AppHandle) -> Res<()> {
     if playing(app) {
         return Err("وضع اللعب يعمل الآن. حدّث بعد أن تنتهي من اللعب.".into());
     }
-    if app.state::<crate::protect::Core>().containers_running() {
-        return Err("برنامج معزول يعمل الآن. أوقفه ثم حدّث.".into());
-    }
     let u = app.state::<Updates>();
     let Some(up) = u.found.lock().unwrap().clone() else { return Err("لا يوجد تحديث.".into()) };
     if u.busy.swap(true, Ordering::Relaxed) {
@@ -99,7 +96,7 @@ pub fn start(app: AppHandle) {
             if tauri::async_runtime::block_on(look(&app)).unwrap_or(false) {
                 // Unattended installs wait until the window is closed and nobody is playing.
                 for _ in 0..144 {
-                    if settings().auto_update && app.get_webview_window("main").is_none() && !playing(&app) && !app.state::<crate::protect::Core>().containers_running() {
+                    if settings().auto_update && app.get_webview_window("main").is_none() && !playing(&app) {
                         if let Err(e) = tauri::async_runtime::block_on(install(&app)) {
                             log(&app, "warn", &e);
                         }

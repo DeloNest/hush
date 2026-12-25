@@ -27,7 +27,7 @@ use windows_sys::Win32::System::{
 const PDH_MORE_DATA: u32 = 0x800007D2;
 const PDH_FMT_NOCAP100: u32 = 0x8000;
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct CpuReading {
     pub usage_pct: f64,
     pub core_max_pct: f64,
@@ -36,7 +36,7 @@ pub struct CpuReading {
     pub power_w: Option<f64>,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct GpuReading {
     pub name: String,
     pub vendor: String,
@@ -51,20 +51,20 @@ pub struct GpuReading {
     pub fan_pct: Option<u32>,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct RamReading {
     pub used_mb: u64,
     pub total_mb: u64,
     pub load_pct: u32,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct DiskReading {
     pub busy_pct: f64,
     pub throughput_mb_s: f64,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct FanReading {
     pub name: String,
     pub value: u32,
@@ -72,14 +72,14 @@ pub struct FanReading {
     pub unit: String,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Capabilities {
     pub gpu_nvml: bool,
     pub cpu_temp: bool,
     pub board_fans: bool,
 }
 
-#[derive(Serialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
 pub struct Telemetry {
     pub cpu: CpuReading,
     pub gpu: GpuReading,
@@ -104,7 +104,7 @@ struct PawnIoFan {
 }
 
 fn read_pawnio_bridge() -> Option<PawnIoSnapshot> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("HisnHush");
+    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Hush");
     let path = dir.join("sensors-pawnio.json");
     let meta = std::fs::metadata(&path).ok()?;
     let age = SystemTime::now().duration_since(meta.modified().ok()?).ok()?;

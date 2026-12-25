@@ -75,7 +75,7 @@ pub fn compute_stats(frametimes_ms: &[f64]) -> Option<FrameStats> {
 pub fn find_presentmon() -> Option<PathBuf> {
     let mut dirs = vec![];
     if let Some(la) = std::env::var_os("LOCALAPPDATA") {
-        dirs.push(PathBuf::from(la).join(r"HisnHush\tools"));
+        dirs.push(PathBuf::from(la).join(r"Hush\tools"));
     }
     if let Ok(me) = std::env::current_exe() {
         if let Some(p) = me.parent() {

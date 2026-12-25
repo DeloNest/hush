@@ -1,7 +1,7 @@
 {
-  "productName": "Hisn",
-  "version": "0.4.1",
-  "identifier": "local.hisn.app",
+  "productName": "Hush",
+  "version": "0.5.0",
+  "identifier": "local.hush.app",
   "build": {
     "frontendDist": "ui"
   },
@@ -10,7 +10,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "حصن",
+        "title": "Hush",
         "width": 1080,
         "height": 720,
         "minWidth": 760,
@@ -41,8 +41,8 @@
       "icons/icon.ico",
       "icons/icon.png"
     ],
-    "publisher": "Hisn",
-    "shortDescription": "Protects your PC from untrusted programs and gets it out of the way while you play",
+    "publisher": "Hush",
+    "shortDescription": "Windows gaming optimizer: game mode, live telemetry, thermal safety watchdog, and per-game profiles",
     "windows": {
       "webviewInstallMode": {
         "type": "downloadBootstrapper"
@@ -60,9 +60,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDRDQUM1RTJFQzM3RTVCNzcKUldSM1czN0RMbDZzVEMxeFB0Qk9jcW52VXQ0ZlRGUkJNTGNkeU94N2NUem9XWHdXTTBWNWhFMUYK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJGMjM4M0M1MjBCNUMyMEUKUldRT3dyVWd4WU1qTDgvZ1RWcHRDNzBPOEc5L2RJTmJ4akV0R0h4N09WcFVxMGVjaXFkc09xUE4K",
       "endpoints": [
-        "https://github.com/DeloNest/hisn/releases/latest/download/latest.json"
+        "https://github.com/DeloNest/hush/releases/latest/download/latest.json"
       ],
       "windows": {
         "installMode": "passive"
