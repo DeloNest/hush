@@ -17,10 +17,11 @@ function el(tag, props, ...kids) {
   return e;
 }
 function ic(name, cls = "", filled = false) {
-  const [size, ...ds] = ICONS[name][filled ? 1 : 0];
+  const [size, ...ds] = ICONS[name] || ICONS.info;
   const s = document.createElementNS(NS, "svg");
   s.setAttribute("viewBox", `0 0 ${size} ${size}`);
-  s.setAttribute("class", "i " + cls);
+  s.setAttribute("shape-rendering", "geometricPrecision");
+  s.setAttribute("class", "i " + (filled ? "filled " : "") + cls);
   s.setAttribute("aria-hidden", "true");
   for (const d of ds) { const p = document.createElementNS(NS, "path"); p.setAttribute("d", d); s.append(p); }
   return s;
@@ -75,7 +76,26 @@ async function go(p) {
   document.querySelector("main").scrollTop = 0;
   const e = $("page"); e.classList.remove("in"); void e.offsetWidth; e.classList.add("in");
 }
-let tele = null, advice = [], boostTools = null, hwProbe = null, helperSt = null, fanHeaders = [], clockConfirmLeft = 0, abResult = null;
+let tele = null, advice = [], boostTools = null, hwProbe = null, helperSt = null, fanHeaders = [], clockConfirmLeft = 0, abResult = null, runApps = { apps: [], services: [], saved_inactive: [] }, appTab = "apps", appSearch = "";
+const appIcons = new Map();
+const boostModes = [
+  ["default", "افتراضي", "تخفيف الخلفية + وضع ذكي"],
+  ["max_close", "أقصى", "إغلاق الخلفية الآمن + أقصى أداء"],
+  ["quiet", "هادئ", "تخفيف خفيف ومراوح هادئة"],
+];
+async function switchBoostMode(mode) {
+  const labels = { default: "الوضع الافتراضي (تخفيف الخلفية)", max_close: "الوضع الأقصى (إغلاق تطبيقات الخلفية الآمنة)", quiet: "الوضع الهادئ" };
+  await call("set_boost_mode", { mode }, `تم التبديل إلى: ${labels[mode] || mode}`);
+}
+function modeSegment(cur) {
+  return el("div", { class: "seg", role: "group", "aria-label": "وضع الأداء" },
+    ...boostModes.map(([id, short, tip]) =>
+      el("button", {
+        class: (cur === id ? "on " : "") + (id === "max_close" ? "max" : ""),
+        title: tip,
+        onclick: () => { if (cur !== id) switchBoostMode(id); },
+      }, short)));
+}
 const base = (p) => p.split("\\").pop();
 function updateCard() {
   const u = S.update;
@@ -84,24 +104,26 @@ function updateCard() {
 }
 function hero() {
   const a = S.active;
+  const curMode = S.settings.boost_mode || "default";
   const who = S.games.length ? S.games.map((g) => g.name).join("، ") : "تفعيل يدوي";
-  const sub = a ? `${who} · ${mins(S.since)}`
+  const sub = a ? `${who} · ${mins(S.since)} · يمكنك تبديل الوضع مباشرة أثناء اللعب`
     : S.settings.auto ? "شغّل أي لعبة وسيبدأ وضع اللعب وحده، ثم يعيد كل شيء كما كان حين تخرج."
     : "التفعيل التلقائي مطفأ. فعّل وضع اللعب قبل أن تبدأ.";
   const b = a ? btn("b", "stop", "إيقاف", () => call("boost", { on: false }, "أعدنا كل شيء كما كان"))
     : btn("p", "flash", "تفعيل الآن", () => call("boost", { on: true }));
   return el("div", { class: "hero " + (a ? "on" : "") }, el("div", { class: "disc" }, ic(a ? "flash" : "game", "", true)),
-    el("div", { class: "grow" }, el("h1", {}, a ? "وضع اللعب يعمل" : "جاهز للعب"), el("div", { class: "sub big" }, sub)), b);
+    el("div", { class: "grow" }, el("h1", {}, a ? "وضع اللعب يعمل" : "جاهز للعب"), el("div", { class: "sub big" }, sub)),
+    el("div", { class: "hero-acts" }, modeSegment(curMode), b));
 }
 const catName = { browsers: "المتصفحات", sync: "مزامنة الملفات", updaters: "المحدّثات وأدوات الخلفية", chat: "تطبيقات المراسلة", work: "تطبيقات العمل" };
 const catIcon = { browsers: "globe", sync: "cloud", updaters: "sync", chat: "bell", work: "work" };
 /* What holds the game back, measured every two seconds while playing. */
 const limitText = {
-  gpu: ["gpu", "warn", "كرت الشاشة هو الحد", "يعمل بكامل طاقته، والمعالج فيه مجال. لفريمات أكثر خفّف من إعدادات اللعبة: الدقة أو Render Resolution، الظلال، الجسيمات، والإضاءة. لا يوجد برنامج يقدر يزيد قوة الكرت."],
-  cpu: ["speed", "warn", "المعالج هو الحد", "أنشط نواة شبه ممتلئة. حصن يخفف برامج الخلفية؛ ومن اللعبة خفّف ما يعتمد على المعالج: مدى الرؤية، الحشود، والفيزياء."],
+  gpu: ["gpu", "warn", "كرت الشاشة هو الحد", "يعمل بكامل طاقته، والمعالج فيه مجال. لفريمات أكثر خفّف من إعدادات اللعبة: الدقة أو Render Resolution، الظلال، الجسيمات، والإضاءة."],
+  cpu: ["speed", "warn", "المعالج هو الحد", "أنشط نواة شبه ممتلئة. Hush يخفف برامج الخلفية؛ ومن اللعبة خفّف ما يعتمد على المعالج: مدى الرؤية، الحشود، والفيزياء."],
   vram: ["gpu", "warn", "ذاكرة كرت الشاشة ممتلئة", "قد تسبب تقطيعاً مفاجئاً. خفّف جودة الخامات (Texture Resolution) أو الدقة."],
   ram: ["gauge", "warn", "ذاكرة الجهاز ممتلئة", "أغلق البرامج الثقيلة قبل اللعب."],
-  throttle: ["speed", "bad", "المعالج يسخن أو مقيّد بالطاقة", "يعمل أبطأ من سرعته الأساسية وهو مشغول، وهذا سبب شائع لهبوط الفريمات المفاجئ. نظّف المراوح وفتحات التهوية، وفي اللابتوب وصّل الشاحن واختر وضع الأداء من برنامج الشركة. لا يوجد برنامج يقدر يتجاوز الحرارة."],
+  throttle: ["speed", "bad", "المعالج يسخن أو مقيّد بالطاقة", "يعمل أبطأ من سرعته الأساسية وهو مشغول، وهذا سبب شائع لهبوط الفريمات المفاجئ. نظّف المراوح وفتحات التهوية، وفي اللابتوب وصّل الشاحن."],
   none: ["ok", "ok", "توازن جيد", "الكرت مشغول بشكل صحي ولا شيء ممتلئ. لو صار فوق 90% وقت الاشتباك، خفّف المؤثرات مثل الجسيمات والظلال."],
   headroom: ["sparkle", "ok", "عندك مجال لجودة أعلى", "الكرت يعمل بأقل من طاقته والمعالج مرتاح. ارفع أولاً ما يحسّن الصورة مثل Render Resolution أو جودة الخامات، وأبقِ الكرت تحت 85% وقت الاشتباك حتى لا تطيح الفريمات. ولو الفريمات منخفضة رغم هذا، فاللعبة غالباً تحدّها: راجع Framerate Limit."],
   idle: ["info", "", "اللعبة لا ترسم الآن", "مصغّرة أو في شاشة تحميل. نكمل القياس حين ترجع لها."],
@@ -140,9 +162,13 @@ window.__TAURI__.event.listen("perf", (e) => {
 
 function live() {
   const n = S.eased.reduce((a, x) => a + x.count, 0);
-  return [el("h2", {}, "ما الذي يحدّ الأداء"), perfCard(), el("h2", {}, "ما يفعله حصن الآن"), group(
+  const closed = S.closed || [];
+  return [el("h2", {}, "ما الذي يحدّ الأداء"), perfCard(), el("h2", {}, "ما يفعله Hush الآن"), group(
     row("power", "وضع الطاقة", S.power ? "على «الأداء الأفضل» حتى تنتهي الجلسة." : !S.settings.power ? "مطفأ من الإعدادات." : "لم يحتج تغييراً: خطتك عالية أصلاً، أو الجهاز على البطارية.", badge(S.power ? "ok" : "", S.power ? "مرفوع" : "كما هو")),
-    row("leaf", "تطبيقات الخلفية", n ? `${n} عملية بأولوية أقل للمعالج والقرص والذاكرة وبوضع توفير الطاقة. لا شيء أُغلق.` : S.settings.throttle ? "لا توجد تطبيقات خلفية من القائمة تعمل الآن." : "التخفيف مطفأ من الإعدادات.", badge(n ? "ok" : "", n ? String(n) : "0"))),
+    closed.length > 0 && row("flash", "تطبيقات أُغلقت بأمان (الوضع الأقصى)", `${closed.length} تطبيقاً أُغلق لتحرير الرام والمعالج بالكامل مع إبقاء برامجك المختارة مفتوحة.`, badge("ok", String(closed.length))),
+    row("leaf", "تطبيقات الخلفية المخففة", n ? `${n} عملية بأولوية أقل للمعالج والقرص والذاكرة وبوضع توفير الطاقة.` : S.settings.boost_mode === "max_close" ? "الوضع الأقصى نشط — يُغلق التطبيقات غير المختارة بدلاً من تخفيفها." : S.settings.throttle ? "لا توجد تطبيقات خلفية من القائمة تعمل الآن." : "التخفيف مطفأ من الإعدادات.", badge(n ? "ok" : "", n ? String(n) : "0"))),
+    closed.length > 0 && el("div", { class: "card only tightcard" }, exp("closed", "التطبيقات المغلقة في هذه الجلسة",
+      el("div", { class: "chips" }, ...closed.map((x) => el("span", { class: "chip" }, x))))),
     S.eased.length > 0 && el("div", { class: "card only tightcard" }, exp("eased", "التطبيقات المخففة",
       el("div", { class: "chips" }, ...S.eased.map((x) => el("span", { class: "chip" }, x.count > 1 ? `${x.name} ×${x.count}` : x.name)))))];
 }
@@ -153,7 +179,7 @@ function plan() {
     row("game", "يبدأ وحده", "نعرف ألعاب Steam وEpic وGOG وXbox وEA وUbisoft وBattle.net وRiot، وما تضيفه أنت.", onoff(s.auto)),
     row("power", "يرفع وضع الطاقة", s.battery ? "حتى على البطارية." : "على الشاحن فقط.", onoff(s.power)),
     row("leaf", "يخفف تطبيقات الخلفية", list, onoff(s.throttle)),
-    row("undo", "يعيد كل شيء بعد الخروج", "حتى لو أُغلق حصن أو انطفأ الجهاز فجأة.", onoff(true)))];
+    row("undo", "يعيد كل شيء بعد الخروج", "حتى لو أُغلق Hush أو انطفأ الجهاز فجأة.", onoff(true)))];
 }
 function suggestions() {
   return S.suggested.map((x) => el("div", { class: "card" }, row("sparkle", `هل ${x.name} لعبة؟`, null,
@@ -172,11 +198,11 @@ function checks() {
   else out.push(["ok", "game", "وضع اللعب في Windows مفعّل", null]);
   if (facts.bg_record) out.push(["warn", "record", "Game Bar يسجّل اللعب في الخلفية باستمرار", "يستهلك من كرت الشاشة والقرص طوال الوقت. يبقى التصوير اليدوي يعمل بعد إيقافه.", ["إيقاف", () => call("tweak_set", { id: "no_bg_record", on: true }, "أُوقف التسجيل في الخلفية")]]);
   if (facts.battery && !facts.ac) out.push(["warn", "battery", "الجهاز على البطارية", "أغلب اللابتوبات تخفض أداء المعالج والكرت بشدة على البطارية. وصّل الشاحن للعب.", null]);
-  if (facts.plan === "saver") out.push(["warn", "power", "خطة الطاقة على «توفير الطاقة»", "حصن يرفعها أثناء اللعب، لكنها تبطئ الجهاز في باقي الوقت.", ["إعدادات الطاقة", () => call("open_page", { id: "power" })]]);
+  if (facts.plan === "saver") out.push(["warn", "power", "خطة الطاقة على «توفير الطاقة»", "Hush يرفعها أثناء اللعب، لكنها تبطئ الجهاز في باقي الوقت.", ["إعدادات الطاقة", () => call("open_page", { id: "power" })]]);
   else if (facts.plan === "high" || facts.plan === "ultimate") out.push(["ok", "power", "خطة الطاقة عالية الأداء", "تركناها كما اخترتها.", null]);
   if (facts.hags === false) out.push(["info", "gpu", "جدولة كرت الشاشة (HAGS) مطفأة", "تفيد بعض الألعاب وتلزم لميزة توليد الإطارات (Frame Generation). جرّبها، وتحتاج إعادة تشغيل.", ["فتح الإعدادات", () => call("open_page", { id: "graphics" })]]);
   else if (facts.hags) out.push(["ok", "gpu", "جدولة كرت الشاشة (HAGS) مفعّلة", null]);
-  if (facts.hvci) out.push(["info", "shield", "حماية الذاكرة (Memory Integrity) مفعّلة", "قد تكلّف بضعة بالمئة من الأداء، لكن Valorant وFACEIT وغيرها تشترطها. لا ننصح بإطفائها، ولن يطفئها حصن.", null]);
+  if (facts.hvci) out.push(["info", "shield", "حماية الذاكرة (Memory Integrity) مفعّلة", "قد تكلّف بضعة بالمئة من الأداء، لكن Valorant وFACEIT وغيرها تشترطها. لا ننصح بإطفائها، ولن يطفئها Hush.", null]);
   if (facts.ram_load >= 85) out.push(["warn", "gauge", `الذاكرة ممتلئة ${facts.ram_load}%`, `من أصل ${facts.ram_gb} GB. أغلق ما لا تحتاجه قبل اللعب.`, null]);
   else out.push(["ok", "gauge", `الذاكرة ${facts.ram_gb} GB · مستخدم ${facts.ram_load}%`, null]);
   if (facts.disk_free_pct < 10) out.push(["warn", "storage", `قرص النظام شبه ممتلئ (${facts.disk_free_gb} GB متاحة)`, "امتلاء القرص يبطئ Windows والتحديثات وملفات الكاش للألعاب.", ["فتح التخزين", () => call("open_page", { id: "storage" })]]);
@@ -184,66 +210,130 @@ function checks() {
 }
 const lvl = (k) => k === "warn" ? "cwarn" : k === "ok" ? "cok" : "cdim";
 const checkRow = ([k, g, t, d, a]) => row(ic(g, "ic " + lvl(k), k !== "info"), t, d, k === "warn" && !a && badge("warn", "تنبيه"), a && btn(k === "warn" ? "p" : "b", null, a[0], a[1]));
-function telemetryCard() {
-  if (!tele) return null;
-  const hw = tele.hardware, s = tele.sensors, b = tele.bench;
-  const cpuParts = [`${Math.round(s.cpu.usage_pct)}% (أعلى نواة ${Math.round(s.cpu.core_max_pct)}%)`];
-  if (s.cpu.clock_mhz) cpuParts.push(`${s.cpu.clock_mhz} MHz`);
-  if (s.cpu.temp_c != null) cpuParts.push(`${Math.round(s.cpu.temp_c)}°C`);
-  if (s.cpu.power_w != null) cpuParts.push(`${s.cpu.power_w.toFixed(0)}W`);
+function tempState(c, warnAt, hotAt) {
+  if (c == null) return ["", "غير متاح", ""];
+  if (c >= hotAt) return ["bad", `${Math.round(c)}°C · حار`, "hot"];
+  if (c >= warnAt) return ["warn", `${Math.round(c)}°C · دافئ`, "warm"];
+  if (c <= 55) return ["ok", `${Math.round(c)}°C · بارد`, ""];
+  return ["ok", `${Math.round(c)}°C · طبيعي`, ""];
+}
+function coolingBadgeKind(c) {
+  if (c === "excellent" || c === "good") return "ok";
+  if (c === "limited") return "warn";
+  if (c === "overheating") return "bad";
+  return "";
+}
+const modeLabel = { auto: "تلقائي ذكي", max_safe: "أقصى أداء آمن", quiet: "هادئ" };
 
-  const gpuParts = [];
-  if (s.gpu.usage_pct != null) gpuParts.push(`${s.gpu.usage_pct}%`);
-  if (s.gpu.temp_c != null) gpuParts.push(`${s.gpu.temp_c}°C`);
-  if (s.gpu.power_w != null) gpuParts.push(`${s.gpu.power_w.toFixed(0)}W`);
-  if (s.gpu.core_clock_mhz != null) gpuParts.push(`${s.gpu.core_clock_mhz} MHz`);
-  if (s.gpu.vram_used_mb != null && s.gpu.vram_total_mb != null) gpuParts.push(`VRAM ${(s.gpu.vram_used_mb / 1024).toFixed(1)}/${(s.gpu.vram_total_mb / 1024).toFixed(1)} GB`);
-  if (s.gpu.fan_pct != null) gpuParts.push(`المروحة ${s.gpu.fan_pct}%`);
+function hwBar(pct) {
+  return el("div", { class: "bar" }, el("span", { style: "width:" + Math.max(2, Math.min(100, pct || 0)).toFixed(0) + "%" }));
+}
 
-  const rows = [
-    row("gauge", hw.cpu_name || "المعالج", cpuParts.join(" · ")),
-    row("gpu", s.gpu.name || hw.gpu_name || "كرت الشاشة", gpuParts.length ? gpuParts.join(" · ") : (s.gpu.vram_total_mb ? `VRAM ${(s.gpu.vram_total_mb / 1024).toFixed(0)} GB` : "قراءة غير مدعومة على هذا الكرت")),
-    row("storage", "الذاكرة والقرص", `RAM ${(s.ram.used_mb / 1024).toFixed(1)}/${(s.ram.total_mb / 1024).toFixed(0)} GB (${s.ram.load_pct}%) · القرص ${Math.round(s.disk.busy_pct)}% (${s.disk.throughput_mb_s.toFixed(1)} MB/s)`),
-  ];
-  if (s.fans.length > 0) {
-    rows.push(row("speed", "المراوح", s.fans.map((f) => `${f.name}: ${f.value} ${f.unit}`).join(" · ")));
-  }
+function hardwareDashboard() {
+  if (!tele) return el("div", { id: "hw-dash" });
+  const hw = tele.hardware, s = tele.sensors, b = tele.bench, ap = tele.autopilot;
+  const [cpuBk, cpuTempTxt, cpuCls] = tempState(s.cpu.temp_c, 78, 86);
+  const [gpuBk, gpuTempTxt, gpuCls] = tempState(s.gpu.temp_c, 74, 83);
+  const cpuClock = s.cpu.clock_mhz ? `${(s.cpu.clock_mhz / 1000).toFixed(2)} GHz` : null;
+  const gpuVram = s.gpu.vram_used_mb != null && s.gpu.vram_total_mb != null
+    ? `VRAM ${(s.gpu.vram_used_mb / 1024).toFixed(1)} / ${(s.gpu.vram_total_mb / 1024).toFixed(0)} GB` : null;
+
+  const cpuCard = el("div", { class: "hwcard " + cpuCls },
+    el("div", { class: "hwtop" }, ic("gauge", "ic cdim"), el("div", { class: "hwname", title: hw.cpu_name || "المعالج" }, hw.cpu_name || "المعالج"), badge(cpuBk, cpuTempTxt)),
+    el("div", { class: "hwbig" }, el("span", { class: "sub" }, "الاستهلاك"), el("span", { class: "hwval" }, `${Math.round(s.cpu.usage_pct)}%`)),
+    hwBar(s.cpu.usage_pct),
+    el("div", { class: "hwmeta" },
+      el("span", {}, `أنشط نواة: ${Math.round(s.cpu.core_max_pct)}%`),
+      cpuClock && el("span", {}, `التردد: ${cpuClock}`),
+      s.cpu.power_w != null && el("span", {}, `الطاقة: ${s.cpu.power_w.toFixed(0)}W`)));
+
+  const gpuLoad = s.gpu.usage_pct ?? 0;
+  const gpuCard = el("div", { class: "hwcard " + gpuCls },
+    el("div", { class: "hwtop" }, ic("gpu", "ic cdim"), el("div", { class: "hwname", title: s.gpu.name || hw.gpu_name || "كرت الشاشة" }, s.gpu.name || hw.gpu_name || "كرت الشاشة"), badge(gpuBk, gpuTempTxt)),
+    el("div", { class: "hwbig" }, el("span", { class: "sub" }, "الضغط"), el("span", { class: "hwval" }, s.gpu.usage_pct != null ? `${s.gpu.usage_pct}%` : "—")),
+    hwBar(gpuLoad),
+    el("div", { class: "hwmeta" },
+      gpuVram && el("span", {}, gpuVram),
+      s.gpu.power_w != null && el("span", {}, `الطاقة: ${s.gpu.power_w.toFixed(0)}W`),
+      s.gpu.fan_pct != null && el("span", {}, `المروحة: ${s.gpu.fan_pct}%`),
+      s.gpu.core_clock_mhz != null && el("span", {}, `${s.gpu.core_clock_mhz} MHz`)));
+
+  const ramCard = el("div", { class: "hwcard " + (s.ram.load_pct >= 88 ? "hot" : s.ram.load_pct >= 75 ? "warm" : "") },
+    el("div", { class: "hwtop" }, ic("storage", "ic cdim"), el("div", { class: "hwname" }, "الذاكرة والتخزين"), badge(s.ram.load_pct >= 85 ? "warn" : "ok", `${s.ram.load_pct}%`)),
+    el("div", { class: "hwbig" }, el("span", { class: "sub" }, "RAM المستخدمة"), el("span", { class: "hwval" }, `${(s.ram.used_mb / 1024).toFixed(1)} / ${(s.ram.total_mb / 1024).toFixed(0)} GB`)),
+    hwBar(s.ram.load_pct),
+    el("div", { class: "hwmeta" },
+      el("span", {}, `نشاط القرص: ${Math.round(s.disk.busy_pct)}%`),
+      el("span", {}, `السرعة: ${s.disk.throughput_mb_s.toFixed(1)} MB/s`)));
+
+  const apCard = el("div", { class: "hwcard" },
+    el("div", { class: "hwtop" }, ic("sparkle", "ic cdim"), el("div", { class: "hwname" }, `الوضع الذكي · ${modeLabel[ap.mode] || "تلقائي ذكي"}`), badge(coolingBadgeKind(ap.cooling), ap.cooling_label)),
+    el("div", { class: "t1", style: "font-weight:600;font-size:13px" }, ap.tier_label),
+    el("div", { class: "sub" }, ap.reason),
+    el("div", { class: "hwmeta" },
+      tele.helper_connected ? el("span", { class: "cok" }, "التحكم المباشر بالعتاد متصل") : el("span", {}, "تحكم النظام فقط (يمكنك تفعيل تحكم الكرت من التحسينات)"),
+      b && b.stats && el("span", {}, `FPS ${b.stats.avg_fps.toFixed(0)} · 1% Low ${b.stats.low_1_pct_fps.toFixed(0)}`)));
+
+  const extra = [];
   if (b && b.stats) {
     const st = b.stats;
-    rows.push(row("game", `قياس الإطارات (PresentMon)`, `المتوسط ${st.avg_fps.toFixed(0)} FPS · 1% Low: ${st.low_1_pct_fps.toFixed(0)} FPS · زمن الإطار ${st.avg_frametime_ms.toFixed(1)} ms`));
-  } else if (b && b.state === "needs_admin") {
-    rows.push(row("info", "قياس الإطارات (PresentMon)", "يتطلب PresentMon صلاحية سجل الأداء (Performance Log Users) أو مدير للقياس."));
+    extra.push(el("div", { class: "card" },
+      row(ic("game", "ic cdim"),
+        `قياس الإطارات المباشر (مدمج): ${st.avg_fps.toFixed(0)} FPS`,
+        `1% Low: ${st.low_1_pct_fps.toFixed(0)} FPS · زمن الإطار: ${st.avg_frametime_ms.toFixed(1)} ms · بدون حقن`,
+        badge("ok", "يعمل تلقائياً"))));
+  } else if (S.active && b && b.state === "needs_admin") {
+    extra.push(el("div", { class: "card" },
+      row(ic("game", "ic cdim"),
+        "قياس الإطارات المدمج (FPS و 1% Low)",
+        "فعّل التحكم التلقائي مرة واحدة ليعمل قياس الفريمات المدمج تلقائياً لجميع ألعابك بدون أي برامج خارجية.",
+        btn("b", "power", "تفعيل الآن", async () => {
+          try { await invoke("hw_helper_start"); toast("تم طلب الموافقة لتفعيل القياس والتحكم التلقائي…"); }
+          catch (e) { toast(String(e)); }
+        }))));
+  }
+  if (tele.fps_compare) {
+    const fc = tele.fps_compare;
+    const beforeTxt = fc.before_fps != null
+      ? `قبل: ${fc.before_fps.toFixed(0)} FPS${fc.before_low1 != null ? ` (1% Low: ${fc.before_low1.toFixed(0)})` : ""}  ←  بعد: ${fc.after_fps.toFixed(0)} FPS${fc.after_low1 != null ? ` (1% Low: ${fc.after_low1.toFixed(0)})` : ""}`
+      : `آخر جلسة مسجّلة: متوسط ${fc.after_fps.toFixed(0)} FPS${fc.after_low1 != null ? ` · 1% Low: ${fc.after_low1.toFixed(0)} FPS` : ""} (ستظهر المقارنة تلقائياً في الجلسة القادمة)`;
+    const dBadge = fc.delta_pct != null
+      ? badge(fc.delta_pct >= 2 ? "ok" : fc.delta_pct <= -2 ? "warn" : "", `${fc.delta_pct >= 0 ? "+" : ""}${fc.delta_pct.toFixed(1)}%`)
+      : badge("", "مرجع أولي");
+    extra.push(el("div", { class: "card" },
+      row(ic("speed", "ic cdim"), `أداء فريماتك (قبل وبعد) · ${fc.game_name}`, beforeTxt, dBadge)));
   }
   if (tele.conflicts.length > 0) {
-    rows.push(row(ic("warn", "ic cwarn", true), "أدوات ضبط تعمل حالياً", tele.conflicts.map((c) => c.name).join("، ") + " — سيتم التنبيه قبل أي تحكم بالعتاد لمنع التعارض."));
+    extra.push(el("div", { class: "card" }, row(ic("warn", "ic cwarn", true), "تعمل أداة ضبط أخرى حالياً", tele.conflicts.map((c) => c.name).join("، ") + " — ننبّهك لمنع تضارب التحكم بالكرت.")));
   }
-  const board = [hw.board_vendor, hw.board_product].filter(Boolean).join(" ");
-  return [
+  return el("div", { id: "hw-dash" },
     el("div", { class: "row tight", style: "justify-content:space-between; margin:16px 0 8px" },
-      el("h2", { style: "margin:0" }, "مراقبة العتاد والأداء الحية"),
-      btn("b", "sync", "أرجع كل شيء", async () => {
-        if (await ask("إرجاع كل شيء؟", "سيُوقف وضع اللعب وتُعاد أولوية العمليات وخطة الطاقة والتحسينات الدائمة إلى وضعها الأصلي.", "أرجع كل شيء")) {
-          await call("revert_all", {}, "تم إرجاع كل الإعدادات إلى وضعها الأصلي");
-        }
-      })),
-    el("div", { class: "card group", id: "tele-card" }, ...rows, board && el("div", { class: "sub", style: "padding:8px 16px" }, `اللوحة الأم: ${board}`)),
-  ];
+      el("h2", { style: "margin:0" }, "جهازك الآن"),
+      el("div", { class: "row tight", style: "gap:6px" },
+        btn("b", "speed", "تغيير الوضع", () => go("tune")),
+        btn("b", "undo", "أرجع كل شيء", async () => {
+          if (await ask("إرجاع كل شيء؟", "سيُوقف وضع اللعب وتُعاد إعدادات الطاقة والكرت والمراوح والتحسينات إلى وضعها الأصلي.", "أرجع كل شيء")) {
+            await call("revert_all", {}, "تم إرجاع كل الإعدادات إلى وضعها الأصلي");
+          }
+        }))),
+    el("div", { class: "hwgrid" }, cpuCard, gpuCard, ramCard, apCard),
+    ...extra);
 }
 function home() {
   const warns = checks().filter((c) => c[0] === "warn");
   return [S.update && updateCard(), hero(), ...suggestions(),
+    hardwareDashboard(),
     !S.autostart && el("div", { class: "card" }, row("power", "شغّل التطبيق مع Windows", "حتى يكتشف ألعابك دون أن تفتحه. يعمل بهدوء وبلا صلاحيات مسؤول.", btn("p", null, "تفعيل", () => call("save_settings", { value: S.settings, autostart: true }, "سيبدأ مع Windows")))),
     ...(S.active ? live() : plan()),
-    ...(telemetryCard() || []),
-    advice.length > 0 && el("div", { class: "card only", style: "margin-top:12px" }, exp("advisor", "مستشار إعدادات اللعبة (اقتراحات بدون تعديل ملفاتك)",
+    advice.length > 0 && el("div", { class: "card only", style: "margin-top:12px" }, exp("advisor", "نصائح لرفع الإطارات داخل اللعبة (بدون تعديل ملفاتك)",
       ...advice.map((a) => row(ic("gpu", "ic cacc", true), a.title, a.detail, badge("ok", a.impact))))),
     warns.length > 0 && el("h2", {}, "يستحق النظر"), ...warns.slice(0, 3).map((c) => el("div", { class: "card group" }, checkRow(c))),
     warns.length > 3 && el("div", { class: "foot" }, btn("b", null, "كل الملاحظات", () => go("tune"))),
-    el("div", { class: "card only" }, exp("safe", "كيف يحمي حصن حسابك من Anti-cheat؟",
+    el("div", { class: "card only" }, exp("safe", "كيف يحمي Hush حسابك من Anti-cheat؟",
       row(ic("ok", "ic cok", true), "لا يلمس اللعبة أبداً", "لا يفتح عملية اللعبة ولا يقرأ ذاكرتها ولا يحقن فيها شيئاً. يعرف أنها تعمل من قائمة العمليات فقط."),
-      row(ic("ok", "ic cok", true), "لا يقترب من Anti-cheat والمشغّلات", "EAC وBattlEye وVanguard وFACEIT وSteam وDiscord وبرامج الصوت والكرت في قائمة ممنوعة."),
-      row(ic("ok", "ic cok", true), "بلا Driver وبلا صلاحيات مسؤول", "كل ما يفعله متاح في إعدادات Windows ومدير المهام."),
-      row(ic("warn", "ic cwarn", true), "لا أحد يقدر يضمن 100%", "قواعد أنظمة Anti-cheat سرية وتتغير. صممنا حصن ليبقى بعيداً عن كل ما يشبه الغش.")))];
+      row(ic("ok", "ic cok", true), "لا يقترب من Anti-cheat والمشغّلات", "EAC وBattlEye وVanguard وFACEIT وSteam وDiscord وبرامج الصوت والكرت في قائمة محمية."),
+      row(ic("ok", "ic cok", true), "رجوع تلقائي كامل", "أي تعديل للطاقة أو الكرت أو المراوح يعود تلقائياً فور إغلاق اللعبة أو ارتفاع الحرارة أو نوم الجهاز."),
+      row(ic("warn", "ic cwarn", true), "لا أحد يقدر يضمن 100%", "قواعد أنظمة Anti-cheat سرية وتتغير. صممنا Hush ليبقى بعيداً عن كل ما يشبه الغش.")))];
 }
 
 /* ---------- games ---------- */
@@ -253,20 +343,19 @@ const arts = new Map();
 function cover(g) {
   const pic = el("div", { class: "pic" });
   const box = el("div", { class: "cover" }, pic);
-  const fill = (url) => {
-    const box = pic;
+  const fill = (art) => {
     const first = g.name.trim().charAt(0).toUpperCase() || "?";
-    if (!url) return box.replaceChildren(el("span", { class: "ph" }, first));
-    if (url.startsWith("data:image/jpeg")) return box.replaceChildren(el("img", { class: "full", src: url, alt: "" }));
-    box.replaceChildren(el("img", { class: "bg", src: url, alt: "" }), el("img", { class: "icon", src: url, alt: "" }));
+    if (!art || !art.url) return pic.replaceChildren(el("span", { class: "ph" }, first));
+    if (art.is_cover) return pic.replaceChildren(el("img", { class: "full", src: art.url, alt: "" }));
+    pic.replaceChildren(el("img", { class: "bg", src: art.url, alt: "" }), el("img", { class: "icon", src: art.url, alt: "" }));
   };
   if (arts.has(g.id)) fill(arts.get(g.id));
-  else { invoke("game_art", { id: g.id }).catch(() => null).then((u) => { arts.set(g.id, u || null); fill(u); }); }
+  else { invoke("game_art", { id: g.id }).catch(() => null).then((a) => { arts.set(g.id, a || null); fill(a); }); }
   if (g.running || g.starting) box.append(el("span", { class: "state badge " + (g.running ? "ok" : "") }, g.running ? "تعمل الآن" : "يبدأ…"));
   return box;
 }
-async function play(g) {
-  try { await invoke("game_play", { id: g.id }); toast("شغّلنا " + g.name + " وفعّلنا وضع اللعب."); }
+async function play(g, mode) {
+  try { await invoke("game_play", { id: g.id, mode: mode || S.settings.boost_mode || "default" }); toast("شغّلنا " + g.name + " وفعّلنا وضع اللعب."); }
   catch (e) { toast(String(e)); }
   refresh();
 }
@@ -294,18 +383,13 @@ async function openProfileDialog(g) {
   let p;
   try { p = await invoke("game_profile_get", { exe: g.path }); }
   catch (e) { toast(String(e)); return; }
-  const dlg = el("dialog", { class: "dlg", style: "max-width:480px;width:92%" });
-  const sel = (opts, val, disabled = false) => {
-    const s = el("select", { style: "padding:6px 10px;border-radius:6px;background:var(--card);color:var(--fg);border:1px solid var(--line)", disabled },
-      ...opts.map(([v, t]) => { const o = el("option", { value: v }, t); if (String(v) === String(val)) o.selected = true; return o; }));
-    return s;
-  };
-  const sPower = sel([["high_performance", "High Performance (أثناء اللعب)"], ["overlay_best", "Best Performance Overlay"], ["none", "بدون تغيير"]], p.power);
-  const sPrio = sel([["default", "افتراضي"], ["above_normal", "أعلى من العادي (Above Normal)"], ["high", "عالية (High)"]], p.priority, p.monitor_only);
-  const sGpu = sel([["stock", "افتراضي (Stock)"], ["quiet", "هادئ (Quiet -80%)"], ["balanced", "متوازن (Balanced)"], ["max_perf", "أقصى أداء ضمن المصنع (MaxPerf)"]], p.gpu_mode || "stock", p.monitor_only);
-  const sAb = sel([["", "بدون"], ["1", "Profile 1"], ["2", "Profile 2"], ["3", "Profile 3"], ["4", "Profile 4"], ["5", "Profile 5"]], p.gpu_profile ?? "", p.monitor_only);
-  const sAbRes = sel([["1", "Profile 1"], ["2", "Profile 2"], ["3", "Profile 3"], ["4", "Profile 4"], ["5", "Profile 5"]], p.afterburner_restore_slot || 1, p.monitor_only);
-  const iFan = el("input", { type: "text", value: p.fan_profile || "", placeholder: "مثلاً: Gaming.json", style: "padding:6px 10px;border-radius:6px;background:var(--card);color:var(--fg);border:1px solid var(--line);width:150px" });
+  const dlg = el("dialog", { class: "profile-dlg" });
+  const sel = (opts, val, disabled = false) => el("select", { disabled },
+    ...opts.map(([v, t]) => { const o = el("option", { value: v }, t); if (String(v) === String(val)) o.selected = true; return o; }));
+
+  const sPower = sel([["high_performance", "أداء عالٍ أثناء اللعب"], ["overlay_best", "تحسين Windows التلقائي"], ["none", "بدون تغيير"]], p.power);
+  const sPrio = sel([["default", "افتراضي"], ["above_normal", "أعلى من العادي"], ["high", "عالية (High)"]], p.priority, p.monitor_only);
+  const sGpu = sel([["stock", "تلقائي (حسب الوضع الذكي)"], ["quiet", "هادئ"], ["balanced", "متوازن"], ["max_perf", "أقصى طاقة مصنعية"]], p.gpu_mode || "stock", p.monitor_only);
   let throttleBg = p.throttle_bg !== false;
   const r = p.last_report;
   const repLine = r ? [
@@ -315,30 +399,36 @@ async function openProfileDialog(g) {
     r.max_gpu_temp_c != null && `أعلى حرارة كرت ${r.max_gpu_temp_c}°C`,
   ].filter(Boolean).join(" · ") : null;
 
+  const prow = (gIc, title, desc, ctl) => el("div", { class: "prow" },
+    el("div", { class: "plabel" }, ic(gIc), el("div", { class: "grow" }, el("div", { class: "t1" }, title), desc && el("div", { class: "sub" }, desc))),
+    el("div", { class: "pctl" }, ctl));
+
   dlg.append(
-    el("div", { class: "t1", dir: "auto", style: "margin-bottom:4px" }, "بروفايل اللعبة: " + g.name),
-    p.monitor_only && el("div", { class: "sub", style: "color:var(--warn);margin-bottom:8px" }, "تم اكتشاف Anti-Cheat — وضع المراقبة فقط مفعّل تلقائياً لحماية حسابك."),
-    repLine && el("div", { class: "sub", style: "margin-bottom:10px" }, "آخر جلسة: " + repLine),
-    group(
-      row("power", "خطة الطاقة أثناء اللعب", null, sPower),
-      row("gauge", "أولوية اللعبة", p.monitor_only ? "مغلق لحماية Anti-Cheat" : "للألعاب الأوفلاين فقط (لا يستخدم Realtime)", sPrio),
-      row("speed", "تخفيف برامج الخلفية", "EcoQoS + أولوية منخفضة للقرص والذاكرة", sw("تخفيف الخلفية", throttleBg, (v) => { throttleBg = v; })),
-      row("gpu", "وضع كرت الشاشة (NVML)", "ضمن حدود الطاقة المصنعية فقط", sGpu),
-      row("gpu", "بروفايل MSI Afterburner", "يُطبّق عند التشغيل ويُرجع بعد اللعب", el("div", { class: "row tight" }, sAb, el("span", { class: "sub" }, "رجوع:"), sAbRes)),
-      row("speed", "بروفايل FanControl", "اسم ملف الإعداد في FanControl", iFan),
-    ),
-    el("div", { class: "row", style: "justify-content:flex-end;margin-top:14px;gap:8px" },
+    el("div", { class: "pdlg-head" },
+      el("div", { class: "grow" },
+        el("h3", { dir: "auto" }, "بروفايل اللعبة: " + g.name),
+        repLine ? el("div", { class: "sub" }, "آخر جلسة: " + repLine) : el("div", { class: "sub" }, "تُطبّق هذه الإعدادات تلقائياً عند تشغيل هذه اللعبة فقط.")),
+      icon("close", "إغلاق", () => { dlg.close(); dlg.remove(); })),
+    el("div", { class: "pdlg-body" },
+      p.monitor_only && el("div", { class: "card", style: "margin:0;border-color:var(--warn)" },
+        row(ic("shield", "ic cwarn", true), "حماية Anti-Cheat مفعّلة لهذه اللعبة", "تم إغلاق تعديلات الأولوية وكرت الشاشة تلقائياً لحماية حسابك.")),
+      el("div", { class: "card group", style: "margin:0" },
+        prow("power", "خطة الطاقة أثناء اللعب", "تعود تلقائياً بعد إغلاق اللعبة", sPower),
+        prow("gauge", "أولوية اللعبة", p.monitor_only ? "مغلقة تلقائياً لحماية Anti-Cheat" : "للألعاب الأوفلاين فقط", sPrio),
+        prow("leaf", "تخفيف أو إغلاق الخلفية", "يعمل حسب الوضع المختار (افتراضي / أقصى / هادئ)", sw("تخفيف الخلفية", throttleBg, (v) => { throttleBg = v; })),
+        prow("gpu", "وضع كرت الشاشة المدمج", "يعمل مباشرة عبر Hush ضمن حدود المصنع فقط", sGpu))),
+    el("div", { class: "pdlg-foot" },
       btn("b", null, "إلغاء", () => { dlg.close(); dlg.remove(); }),
-      btn("p", null, "حفظ البروفايل", async () => {
+      btn("p", "ok", "حفظ البروفايل", async () => {
         const next = {
           monitor_only: p.monitor_only,
           priority: sPrio.value,
           power: sPower.value,
           throttle_bg: throttleBg,
-          gpu_profile: sAb.value ? Number(sAb.value) : null,
-          afterburner_restore_slot: Number(sAbRes.value) || 1,
+          gpu_profile: null,
+          afterburner_restore_slot: 1,
           gpu_mode: sGpu.value,
-          fan_profile: iFan.value.trim() || null,
+          fan_profile: null,
           last_report: p.last_report || null,
         };
         try {
@@ -356,19 +446,69 @@ function gameMenu(g, anchor) {
   const where = srcName[g.source] || "مجلد ألعاب";
   menu(anchor, el("div", { class: "mh" }, el("div", { class: "t1", dir: "auto" }, g.name), el("div", { class: "sub" }, where), el("span", { class: "sub path", title: g.path }, g.path)), [
     ["set", "بروفايل وإعدادات اللعبة", () => openProfileDialog(g)],
+    ["file", "تغيير صورة الغلاف…", async () => { if (await call("game_set_art", { id: g.id })) { arts.delete(g.id); toast("تم تحديث غلاف " + g.name); refresh(false); } }],
     ["open", "فتح مجلد اللعبة", () => call("game_reveal", { id: g.id })],
     !g.custom && ["eyeoff", "إخفاء من القائمة", () => call("game_hide", { id: g.id, hidden: true }, "أُخفيت " + g.name + ". لن يتفعّل وضع اللعب معها تلقائياً.")],
     g.custom && ["del", "إزالة من القائمة", async () => { if (await ask("إزالة اللعبة؟", g.name + "\nتُزال من القائمة فقط، ولا يُحذف شيء من جهازك.", "إزالة")) call("game_remove", { path: g.id }); }, true],
   ]);
 }
+const gameModeChoice = new Map();
+function openModeMenu(g, anchor, onPick) {
+  closeMenu();
+  const cur = gameModeChoice.get(g.id) || S.settings.boost_mode || "default";
+  const choices = [
+    ["default", "sparkle", "الوضع الافتراضي", "تخفيف برامج الخلفية دون إغلاقها + مراقبة ذكية"],
+    ["max_close", "flash", "الوضع الأقصى", "إغلاق تطبيقات الخلفية الآمنة (ما عدا برامجك المختارة)"],
+    ["quiet", "leaf", "الوضع الهادئ", "تخفيف خفيف مع إبقاء المراوح هادئة"],
+  ];
+  const m = el("div", { class: "menu", role: "menu" },
+    el("div", { class: "mh" }, el("div", { class: "t1" }, "وضع التشغيل"), el("div", { class: "sub" }, "يمكنك تغييره حتى أثناء اللعب")),
+    el("div", { class: "sep" }),
+    ...choices.map(([id, gIc, title, desc]) =>
+      el("button", {
+        class: "mi mchoice" + (cur === id ? " on" : ""),
+        role: "menuitem",
+        onclick: () => {
+          closeMenu();
+          gameModeChoice.set(g.id, id);
+          onPick(id);
+          if (g.running) switchBoostMode(id);
+        },
+      }, ic(gIc), el("div", { class: "grow" }, el("div", { class: "t1" }, title), el("div", { class: "sub" }, desc)), cur === id && ic("check"))));
+  document.body.append(m);
+  const r = anchor.getBoundingClientRect(), mw = m.offsetWidth, mh = m.offsetHeight;
+  const x = Math.min(Math.max(8, r.right - mw), innerWidth - mw - 8);
+  const y = r.bottom + 4 + mh > innerHeight - 8 ? r.top - mh - 4 : r.bottom + 4;
+  m.style.left = x + "px"; m.style.top = Math.max(8, y) + "px";
+  menuEl = m;
+  m.querySelector(".mi").focus();
+}
+
 function tile(g) {
   const busy = g.running || g.starting;
-  const more = icon("more", "خيارات " + g.name, (e) => gameMenu(g, e.currentTarget));
-  const prof = icon("set", "بروفايل " + g.name, () => openProfileDialog(g));
+  const more = el("button", { class: "card-ic", title: "خيارات " + g.name, "aria-label": "خيارات " + g.name, onclick: (e) => gameMenu(g, e.currentTarget) }, ic("more"));
+  const shortMap = { default: "افتراضي", max_close: "أقصى", quiet: "هادئ" };
+  let picked = gameModeChoice.get(g.id) || S.settings.boost_mode || "default";
+  const modeLbl = el("span", {}, "وضع: " + (shortMap[picked] || "افتراضي"));
+  const modeBtn = el("button", {
+    class: "modebtn",
+    title: "اختر وضع تشغيل اللعبة (افتراضي / أقصى / هادئ)",
+    onclick: (e) => openModeMenu(g, e.currentTarget, (next) => {
+      picked = next;
+      modeLbl.textContent = "وضع: " + (shortMap[next] || "افتراضي");
+    }),
+  }, modeLbl, ic("down"));
+
   return el("div", { class: "tile" + (g.running ? " live" : ""), oncontextmenu: (e) => { e.preventDefault(); gameMenu(g, more); } }, cover(g),
-    el("div", { class: "meta" }, el("div", { class: "name", dir: "auto", title: g.name }, g.name), el("div", { class: "sub" }, srcName[g.source] || "مجلد ألعاب"),
+    el("div", { class: "meta" },
+      el("div", { class: "meta-top" },
+        el("div", { class: "meta-title" },
+          el("div", { class: "name", dir: "auto", title: g.name }, g.name),
+          el("div", { class: "sub" }, srcName[g.source] || "مجلد ألعاب")),
+        el("div", { class: "card-tools" }, more)),
       el("div", { class: "acts" },
-        btn("p", busy ? null : "play", g.running ? "تعمل" : g.starting ? "يبدأ…" : "تشغيل", () => play(g), { disabled: busy || !g.playable }), prof, more)));
+        btn("p", busy ? null : "play", g.running ? "تعمل" : g.starting ? "يبدأ…" : "تشغيل", () => play(g, picked), { disabled: busy || !g.playable }),
+        modeBtn)));
 }
 /* Launchers get their own tab; folders and added games share "أخرى". */
 const tabOf = (g) => (g.source === "folder" || g.source === "custom" ? "other" : g.source);
@@ -458,17 +598,15 @@ function boostToolsSection() {
   };
 
   return [
-    el("h2", {}, "أدوات Game Boost المتقدمة"),
+    el("h2", {}, "قياس الإطارات المدمج ومختبر A/B"),
     group(
-      row("gpu", "كرت الشاشة (NVML)", nvmlDesc, g.nvml_available ? badge("ok", "مدعوم") : badge("off", "غير متاح")),
-      row("gpu", "MSI Afterburner", abDesc, g.afterburner_path ? badge("ok", "متصل") : badge("off", "غير مثبّت")),
-      row("speed", "التبريد والمراوح", fanDesc, boostTools.fancontrol_found ? badge("ok", "متصل") : badge("off", "BIOS Auto")),
-      row("game", "قياس الإطارات (PresentMon)", pmDesc,
-        boostTools.presentmon_found ? badge("ok", "جاهز") : btn("b", "open", "فتح مجلد الأدوات", () => call("reveal", { path: boostTools.tools_dir }))),
+      row("game", "قياس الإطارات المدمج (Windows ETW)",
+        "مدمج بالكامل داخل Hush بدون تحميل أي ملفات خارجية وبدون حقن — يقيس متوسط FPS و 1% Low تلقائياً ويعرض المقارنة في الرئيسية.",
+        badge("ok", "مدمج وتلقائي")),
     ),
     el("div", { class: "card only", style: "margin-top:12px" }, exp("ablab", "مختبر A/B (تحقق إحصائي قبل وبعد — 3 قياسات)",
       el("div", { style: "padding:12px 16px;display:grid;gap:8px" },
-        el("div", { class: "sub" }, "أدخل 3 قياسات قبل التعديل و3 بعد التعديل؛ يُبقي حصن الخيار فقط إذا كان التحسّن أكبر من تذبذب القياس."),
+        el("div", { class: "sub" }, "أدخل 3 قياسات قبل التعديل و3 بعد التعديل؛ يُبقي Hush الخيار فقط إذا كان التحسّن أكبر من تذبذب القياس."),
         el("div", { class: "row tight", style: "gap:6px;flex-wrap:wrap" }, el("strong", { style: "min-width:52px" }, "قبل:"), ...bInputs.flatMap(([a, b], i) => [el("span", { class: "sub" }, `#${i + 1}`), a, b])),
         el("div", { class: "row tight", style: "gap:6px;flex-wrap:wrap" }, el("strong", { style: "min-width:52px" }, "بعد:"), ...cInputs.flatMap(([a, b], i) => [el("span", { class: "sub" }, `#${i + 1}`), a, b])),
         el("div", { class: "row", style: "margin-top:4px;gap:10px;align-items:center" },
@@ -581,23 +719,189 @@ function builtInBoardFansSection() {
   ];
 }
 
+function smartPlanCard() {
+  const s = S.settings;
+  const ap = tele ? tele.autopilot : null;
+  const connected = (tele && tele.helper_connected) || (helperSt && helperSt.status === "pong");
+  const startHelper = async () => {
+    try {
+      await invoke("hw_helper_start");
+      toast("تم طلب الموافقة لتفعيل التحكم التلقائي بالعتاد…");
+      setTimeout(async () => {
+        helperSt = await invoke("hw_helper_status").catch(() => null);
+        tele = await invoke("live_telemetry").catch(() => tele);
+        refresh(false);
+      }, 1800);
+    } catch (e) { toast(String(e)); }
+  };
+  return el("div", { class: "card group", id: "ap-plan" },
+    row(ic("sparkle", "ic cacc", true),
+      ap ? ap.headline : "الوضع التلقائي الذكي جاهز",
+      ap ? ap.reason : "يراقب حرارة جهازك وأداء اللعبة تلقائياً ويرفع الأداء بأمان.",
+      ap && badge(coolingBadgeKind(ap.cooling), ap.cooling_label)),
+    ap && ap.plan_steps && ap.plan_steps.length > 0 && el("div", { class: "item" },
+      el("div", { class: "t1", style: "font-weight:600;font-size:13px" }, "ماذا سيفعل Hush تلقائياً عند اللعب؟"),
+      el("ul", { class: "planlist" }, ...ap.plan_steps.map((st) => el("li", {}, ic("ok"), el("span", {}, st))))),
+    row("shield", "التحكم التلقائي بطاقة الكرت والمروحة",
+      connected ? "مفعّل وجاهز — يتحكم Hush بالعتاد تلقائياً ضمن حدود المصنع ويعيد كل شيء عند إغلاق اللعبة أو النوم."
+        : "اختياري: فعّله بضغطة واحدة ليتمكن Hush من رفع كفاءة كرت الشاشة وتبريده تلقائياً أثناء اللعب بدون أي تطبيقات خارجية.",
+      connected ? badge("ok", "مفعّل") : btn("p", "power", "تفعيل التحكم التلقائي", startHelper)),
+    connected && s.smart_mode !== "quiet" && row("flash", "رفع تلقائي خفيف لتردد الكرت عند ثبات التبريد",
+      "يُفعَّل فقط إذا أثبت جهازك حرارة منخفضة ومستقرة تماماً أثناء اللعب، ويتراجع فوراً عند أي ارتفاع.",
+      sw("رفع تلقائي خفيف للتردد", Boolean(s.auto_clock_boost), (v) => call("save_settings", { value: { ...s, auto_clock_boost: v }, autostart: S.autostart }))),
+  );
+}
+
+function appIconEl(a) {
+  const box = el("div", { class: "appico" });
+  const fill = (url) => {
+    if (url) box.replaceChildren(el("img", { src: url, alt: "" }));
+    else box.replaceChildren(ic("app"));
+  };
+  if (!a.path) { fill(null); return box; }
+  if (appIcons.has(a.path)) fill(appIcons.get(a.path));
+  else {
+    fill(null);
+    invoke("prog_icon", { path: a.path }).catch(() => null).then((u) => { appIcons.set(a.path, u || null); fill(u); });
+  }
+  return box;
+}
+
+function keepRunningSection() {
+  const s = S.settings;
+  const keptList = s.keep_running || [];
+  const apps = (runApps && runApps.apps) || [];
+  const services = (runApps && runApps.services) || [];
+  const inactive = (runApps && runApps.saved_inactive) || [];
+
+  const toggleGroup = async (groupItem) => {
+    const exes = groupItem.exes.map((x) => x.toLowerCase());
+    const next = groupItem.kept
+      ? keptList.filter((k) => !exes.includes(k.toLowerCase()))
+      : [...keptList, ...exes.filter((x) => !keptList.some((k) => k.toLowerCase() === x))];
+    await call("save_settings", { value: { ...s, keep_running: next }, autostart: S.autostart });
+    runApps = await invoke("running_apps").catch(() => runApps);
+    refresh(false);
+  };
+
+  const renderGroupGrid = (list) => {
+    const q = appSearch.trim().toLowerCase();
+    const shown = list.filter((a) => !q || a.name.toLowerCase().includes(q) || a.source.toLowerCase().includes(q) || a.exes.some((x) => x.includes(q)));
+    if (shown.length === 0) {
+      return el("div", { class: "card", id: "keep-grid" },
+        el("div", { class: "sub" }, appTab === "apps" ? "لا توجد تطبيقات مفتوحة مطابقة الآن." : "لا توجد خدمات خلفية مطابقة الآن."));
+    }
+    return el("div", { class: "appgrid", id: "keep-grid" }, ...shown.map((a) => {
+      const subText = a.is_service
+        ? `${a.exes.length > 1 ? `${a.exes.length} خدمات · ` : "خدمة · "}${a.source}`
+        : [a.source && a.source.toLowerCase() !== a.name.toLowerCase() ? a.source : null, a.instances > 1 ? `×${a.instances}` : "يعمل الآن"].filter(Boolean).join(" · ");
+      return el("button", {
+        class: "appcard" + (a.kept ? " kept" : ""),
+        title: a.is_service ? `${a.name}: ${a.exes.join(", ")}` : (a.path || a.exes.join(", ")),
+        onclick: () => toggleGroup(a),
+      },
+        appIconEl(a),
+        el("div", { class: "appinfo" },
+          el("div", { class: "appname", dir: "auto" }, a.name),
+          el("div", { class: "appmeta", dir: "auto" }, subText)),
+        el("div", { class: "appchk" }, ic("check")));
+    }));
+  };
+
+  const tabBtn = (id, label, count) => el("button", {
+    class: "tab",
+    role: "tab",
+    "aria-selected": String(appTab === id),
+    onclick: () => { appTab = id; refresh(false); },
+  }, el("span", {}, label), el("span", { class: "n" }, String(count)));
+
+  const searchIn = el("input", {
+    type: "search",
+    value: appSearch,
+    placeholder: appTab === "apps" ? "ابحث في التطبيقات المفتوحة…" : "ابحث في خدمات الخلفية أو المصدر (Apple، VMware…)",
+    oninput: (e) => {
+      appSearch = e.target.value;
+      const g = $("keep-grid");
+      if (g) g.replaceWith(renderGroupGrid(appTab === "apps" ? apps : services));
+    },
+  });
+
+  return [
+    el("div", { class: "h2" },
+      el("h2", {}, `تطبيقات وخدمات تبقى مفتوحة بجانب لعبتك (${keptList.length})`),
+      btn("b", "scan", "تحديث", async () => { runApps = await invoke("running_apps").catch(() => runApps); refresh(false); })),
+    el("div", { class: "sub", style: "margin:-4px 0 10px" }, "في «الوضع الأقصى» يغلق Hush البرامج والخدمات غير المحددة هنا لتحرير كامل موارد الجهاز. اضغط على أي تطبيق أو مجموعة خدمات لإبقائها شغالة."),
+    el("div", { class: "appbar" },
+      el("div", { class: "tabs", role: "tablist", style: "margin:0" },
+        tabBtn("apps", "التطبيقات", apps.length),
+        tabBtn("services", "خدمات الخلفية", services.length)),
+      searchIn),
+    renderGroupGrid(appTab === "apps" ? apps : services),
+    inactive.length > 0 && el("div", { class: "card", style: "margin-top:8px;padding:10px 14px" },
+      el("div", { class: "sub", style: "margin-bottom:6px" }, "استثناءات محفوظة مسبقاً (غير شغالة حالياً):"),
+      el("div", { style: "display:flex;flex-wrap:wrap;gap:6px" }, ...inactive.map((exe) =>
+        el("span", { class: "chip" }, exe.replace(/\.exe$/i, ""),
+          el("button", {
+            class: "chipbtn",
+            title: "إزالة",
+            onclick: async () => {
+              const next = keptList.filter((k) => k.toLowerCase() !== exe.toLowerCase());
+              await call("save_settings", { value: { ...s, keep_running: next }, autostart: S.autostart });
+              runApps = await invoke("running_apps").catch(() => runApps);
+              refresh(false);
+            },
+          }, "×"))))),
+  ];
+}
+
+function smartAutoPilotSection() {
+  const s = S.settings;
+  const cur = s.boost_mode || "default";
+  const modes = [
+    ["default", "sparkle", "الوضع الافتراضي (تخفيف فقط)", "يخفف برامج الخلفية دون إغلاقها، مع الوضع الذكي الذي يراقب الحرارة ويرفع أداء الكرت تدريجياً بأمان."],
+    ["max_close", "flash", "الوضع الأقصى (إغلاق الخلفية)", "يغلق تطبيقات الخلفية الآمنة بالكامل (ما عدا اللعبة وHush وبرامجك المختارة أدناه) ويمنح أقصى أداء آمن وتبريد قوي."],
+    ["quiet", "leaf", "الوضع الهادئ", "تخفيف خفيف للخلفية مع الحفاظ على هدوء المراوح وإعدادات المصنع للكرت."],
+  ];
+  return [
+    el("div", { class: "row tight", style: "justify-content:space-between; margin:0 0 10px" },
+      el("h2", { style: "margin:0" }, "أوضاع اللعب والأداء (قابلة للتبديل حتى أثناء اللعب)"),
+      btn("b", "undo", "أرجع كل شيء", async () => {
+        if (await ask("إرجاع كل شيء؟", "سيُوقف وضع اللعب وتُعاد إعدادات الطاقة والكرت والمراوح والتحسينات إلى وضعها الأصلي.", "أرجع كل شيء")) {
+          await call("revert_all", {}, "تم إرجاع كل الإعدادات إلى وضعها الأصلي");
+        }
+      })),
+    el("div", { class: "modegrid" }, ...modes.map(([id, g, title, desc]) =>
+      el("button", { class: "modecard" + (cur === id ? " on" : ""), onclick: () => switchBoostMode(id) },
+        el("div", { class: "mhead" }, ic(g, "", cur === id), el("span", {}, title)),
+        el("div", { class: "sub" }, desc)))),
+    smartPlanCard(),
+    ...keepRunningSection(),
+  ];
+}
+
 function tune() {
   const head = el("h1", { class: "top" }, "التحسينات");
   if (!facts || !tw) return [head, el("div", { class: "prog" })];
   const [list, changed] = tw;
-  return [head, ...builtInGpuSection(), ...builtInBoardFansSection(), ...boostToolsSection(),
-    el("div", { class: "h2" }, el("h2", {}, "فحص الجهاز"), icon("scan", "فحص من جديد", async () => { facts = await invoke("diagnose"); boostTools = await invoke("boost_tools_status").catch(() => boostTools); refresh(); })),
+  return [head,
+    ...smartAutoPilotSection(),
+    el("div", { class: "h2" }, el("h2", {}, "فحص الجهاز"), icon("scan", "فحص من جديد", async () => { facts = await invoke("diagnose"); boostTools = await invoke("boost_tools_status").catch(() => boostTools); tele = await invoke("live_telemetry").catch(() => tele); refresh(); })),
     group(...checks().sort((a, b) => ["warn", "info", "ok"].indexOf(a[0]) - ["warn", "info", "ok"].indexOf(b[0])).map(checkRow)),
     ...cleanSection(),
-    el("h2", {}, "إعدادات دائمة"),
+    el("h2", {}, "إعدادات Windows الآمنة"),
     el("div", { class: "sub", style: "margin:-4px 0 8px" }, "كلها من إعدادات Windows نفسها ولحسابك فقط. نحفظ القيمة الأصلية قبل أي تغيير."),
     group(...list.map((t) => { const [g, n, d] = tweakText[t.id]; return row(g, n, d, sw(n, t.on, (v) => call("tweak_set", { id: t.id, on: v }))); })),
-    el("div", { class: "foot" }, btn("b", "undo", "استرجاع القيم الأصلية", async () => { if (await ask("استرجاع القيم الأصلية؟", "نعيد كل إعداد غيّره حصن إلى ما كان عليه قبله.", "استرجاع")) call("tweaks_restore", {}, "أُعيدت القيم الأصلية"); }, { disabled: !changed })),
-    el("div", { class: "card only" }, exp("not", "ما لا يفعله حصن، ولماذا",
+    el("div", { class: "foot" }, btn("b", "undo", "استرجاع القيم الأصلية", async () => { if (await ask("استرجاع القيم الأصلية؟", "نعيد كل إعداد غيّره Hush إلى ما كان عليه قبله.", "استرجاع")) call("tweaks_restore", {}, "أُعيدت القيم الأصلية"); }, { disabled: !changed })),
+    el("div", { class: "card only expert-box" }, exp("expert_tools", "إعدادات متقدمة (للخبراء فقط — تحكم يدوي بكرت الشاشة ومختبر A/B)",
+      el("div", { class: "expert-inner" },
+        el("div", { class: "sub", style: "margin-bottom:8px" }, "لا تحتاج لفتح هذا القسم للاستخدام اليومي؛ الوضع التلقائي الذكي يتكفّل بكل شيء بأمان، ومراوح اللوحة الأم والتبريد المائي تبقى دائماً على تحكم BIOS التلقائي ولا تُلمس."),
+        ...builtInGpuSection(),
+        ...boostToolsSection()))),
+    el("div", { class: "card only" }, exp("not", "ما لا يفعله Hush، ولماذا",
       row(ic("bad", "ic cdim"), "لا يغلق برامجك ولا يوقفها", "يخففها فقط، فلا تضيع رسالة أو ملف لم يُحفظ."),
       row(ic("bad", "ic cdim"), "لا يعطّل الحماية أو التحديثات", "Defender وMemory Integrity وSecure Boot تبقى كما هي، وبعض الألعاب تشترطها."),
       row(ic("bad", "ic cdim"), "لا «منظف رام» ولا تعديلات شبكة وخدمات بالجملة", "أغلبها بلا فائدة مثبتة، وبعضها يضر الثبات."),
-      row(ic("bad", "ic cdim"), "لا يعد بأرقام FPS", "المكسب الحقيقي في ثبات الإطارات، وأوضح على الأجهزة المزدحمة بالبرامج.")))];
+      row(ic("bad", "ic cdim"), "لا يتجاوز حدود الأمان أبداً", "لا يرفع الجهد ولا يعدل BIOS ولا يلمس منافذ المراوح غير المعرّفة أو المضخة.")))];
 }
 
 /* ---------- activity ---------- */
@@ -637,13 +941,13 @@ function settings() {
     el("div", { class: "card group" }, ...cats.map(cat),
       s.extra.length > 0 && el("div", { class: "row item" }, ic("add", "ic"), el("div", { class: "grow" }, el("div", { class: "t1" }, "أضفتها بنفسك"),
         el("div", { class: "chips" }, ...s.extra.map((x) => el("span", { class: "chip" }, x, el("button", { class: "chipbtn", title: "إزالة", onclick: () => save({ extra: s.extra.filter((y) => y !== x) }) }, "×"))))))),
-    el("div", { class: "sub", style: "margin-top:8px" }, "لا نلمس أبداً: اللعبة (مع Anti-cheat)، المشغّلات، Discord والصوت، التسجيل والبث، برامج كرت الشاشة، وحصن."),
+    el("div", { class: "sub", style: "margin-top:8px" }, "لا نلمس أبداً: اللعبة (مع Anti-cheat)، المشغّلات، Discord والصوت، التسجيل والبث، برامج كرت الشاشة، وHush."),
     el("h2", {}, "عام"), general, foot];
 }
 
 const media = matchMedia("(prefers-color-scheme: dark)");
 function theme() {
-  const t = S ? S.settings.theme : "system";
+  const t = S ? (S.settings.theme || "dark") : "dark";
   document.documentElement.dataset.theme = t === "system" ? (media.matches ? "dark" : "light") : t;
   win.setTheme(t === "system" ? null : t).catch(() => {});
 }
@@ -657,7 +961,7 @@ async function refresh(full) {
     const loads = [];
     if (page === "games") loads.push(invoke("games", { rescan: false }).then((x) => (gamesList = x)));
     if (page === "tune" || (page === "home" && (full || !facts))) loads.push(invoke("diagnose").then((x) => (facts = x)));
-    if (page === "tune") loads.push(invoke("tweaks_list").then((x) => (tw = x)));
+    if (page === "tune") loads.push(invoke("tweaks_list").then((x) => (tw = x)), invoke("live_telemetry").then((x) => (tele = x)).catch(() => {}), invoke("running_apps").then((x) => (runApps = x)).catch(() => {}));
     if (page === "tune" && (full || !cleanInfo)) loads.push(invoke("clean_status").then((x) => (cleanInfo = x)), invoke("boost_tools_status").then((x) => (boostTools = x)).catch(() => {}), invoke("hw_probe").then((x) => (hwProbe = x)).catch(() => {}), invoke("fan_headers_get").then((x) => (fanHeaders = x)).catch(() => {}), invoke("hw_helper_status").then((x) => { helperSt = x; clockConfirmLeft = x && x.pending_clock_confirm_s != null ? x.pending_clock_confirm_s : 0; }).catch(() => {}));
     if (page === "act") loads.push(invoke("events").then((x) => (evs = x)));
     if (page === "home") loads.push(invoke("live_telemetry").then((x) => (tele = x)).catch(() => {}), invoke("settings_advice").then((x) => (advice = x)).catch(() => {}));
@@ -682,6 +986,16 @@ window.addEventListener("focus", () => { document.body.classList.remove("inactiv
 theme();
 let pending = null;
 window.__TAURI__.event.listen("changed", () => { if (!pending) pending = setTimeout(() => { pending = null; refresh(false); }, 400); });
-setInterval(() => { if (S && page === "home" && !document.hidden && !document.querySelector("dialog[open]")) invoke("live_telemetry").then((x) => { tele = x; if (page === "home") refresh(false); }).catch(() => {}); }, 2500);
+setInterval(() => {
+  if (!S || document.hidden || document.querySelector("dialog[open]")) return;
+  if (page !== "home" && page !== "tune") return;
+  invoke("live_telemetry").then((x) => {
+    tele = x;
+    const hd = $("hw-dash");
+    if (hd && page === "home") hd.replaceWith(hardwareDashboard());
+    const ap = $("ap-plan");
+    if (ap && page === "tune") ap.replaceWith(smartPlanCard());
+  }).catch(() => {});
+}, 2500);
 setInterval(() => { if (S && S.active && page === "home" && !document.querySelector("dialog[open]")) refresh(false); }, 30000);
 go("home");

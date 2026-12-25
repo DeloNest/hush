@@ -36,6 +36,8 @@ pub struct St {
     /// Games the user stopped the boost for; ignored until they exit.
     snoozed: Vec<u32>,
     failed: HashSet<u32>,
+    /// Background app names safely closed in Max/Close mode during this session.
+    pub closed: Vec<String>,
     fullscreen: Option<(u32, u32)>,
     /// A game started from Hush: boosted before it even appears.
     pub launched: Option<Launched>,
@@ -66,6 +68,8 @@ pub struct Engine {
     pub bench: Mutex<Option<hush::bench::PresentMonCollector>>,
     pub watchdog: std::sync::atomic::AtomicBool,
     pub thermal: Mutex<hush::watchdog::ThermalMonitor>,
+    pub autopilot: Mutex<hush::autopilot::AutoPilot>,
+    pub session_mono: Mutex<Option<Instant>>,
     pub track: Mutex<SessionTrack>,
 }
 
@@ -191,6 +195,44 @@ pub fn detect(procs: &[Proc], lib: &Library, gl: &GameList) -> Vec<Running> {
     out
 }
 
+/// Safely closes non-system background apps in `max_close` mode, respecting `keep_running`,
+/// active games, game folders, and all Windows/driver/launcher/anti-cheat protections.
+fn close_bg(st: &mut St, procs: &[Proc], s: &Settings, dirs: &[String]) -> usize {
+    if s.boost_mode != "max_close" {
+        return 0;
+    }
+    let active_pids: Vec<u32> = st.games.iter().map(|g| g.pid).collect();
+    let mut closed_now = 0usize;
+    for p in procs {
+        if st.failed.contains(&p.pid) {
+            continue;
+        }
+        if !guard::is_closable_user_app(p, dirs, &active_pids) {
+            continue;
+        }
+        if s.keep_running.iter().any(|k| k.eq_ignore_ascii_case(&p.lname())) {
+            continue;
+        }
+        match guard::close_background_app(p, &s.keep_running, dirs, &active_pids) {
+            Ok(()) => {
+                closed_now += 1;
+                let pretty = p
+                    .path
+                    .as_deref()
+                    .map(crate::pretty_name)
+                    .unwrap_or_else(|| p.name.clone());
+                if !st.closed.iter().any(|x| x.eq_ignore_ascii_case(&pretty)) {
+                    st.closed.push(pretty);
+                }
+            }
+            Err(_) => {
+                st.failed.insert(p.pid);
+            }
+        }
+    }
+    closed_now
+}
+
 fn ease(st: &mut St, procs: &[Proc], s: &Settings, dirs: &[String]) -> usize {
     if !s.throttle {
         return 0;
@@ -296,34 +338,11 @@ fn start(app: &AppHandle, st: &mut St, procs: &[Proc], s: &Settings, dirs: &[Str
             Err(e) => log(app, "warn", &format!("لم نغيّر وضع الطاقة: {e}")),
         }
     }
-    let n = if profile.throttle_bg { ease(st, procs, s, dirs) } else { 0 };
+    let closed_n = close_bg(st, procs, s, dirs);
+    let n = if s.boost_mode != "max_close" && profile.throttle_bg { ease(st, procs, s, dirs) } else { 0 };
     // Raise game CPU priority ONLY for non-anti-cheat offline games when configured in profile.
     if !profile.monitor_only && profile.priority != hush::profiles::GamePriority::Default {
-        // Apply GPU profile (Afterburner slot or factory-bounded NVML preset) when configured.
-    if !profile.monitor_only && (profile.gpu_profile.is_some() || profile.gpu_mode != hush::gpu::GpuMode::Stock) {
-        match hush::gpu::apply(profile.gpu_mode, profile.gpu_profile, profile.afterburner_restore_slot, procs) {
-            Ok(Some(saved_gpu)) => {
-                st.j.gpu = Some(saved_gpu);
-                let _ = journal::save(&st.j);
-                log(app, "info", "طُبّق بروفايل كرت الشاشة لهذه الجلسة (سيُرجع تلقائياً بعد اللعب)");
-            }
-            Ok(None) => {}
-            Err(e) => log(app, "warn", &format!("لم يُطبّق بروفايل كرت الشاشة: {e}")),
-        }
-    }
-    // Apply FanControl profile if configured for this game.
-    if let Some(cfg) = profile.fan_profile.as_deref() {
-        if let Some(exe) = hush::fans::find_fancontrol() {
-            if hush::fans::apply_fancontrol(&exe, cfg).is_ok() {
-                st.j.fan = Some(hush::fans::SavedFan {
-                    fancontrol_restore_config: Some("default.json".into()),
-                });
-                let _ = journal::save(&st.j);
-                log(app, "info", &format!("طُبّق بروفايل المراوح ({cfg}) لهذه الجلسة"));
-            }
-        }
-    }
-    for g in &st.games {
+        for g in &st.games {
             let gp = Path::new(&g.exe);
             if let Some(pr) = procs.iter().find(|p| p.pid == g.pid) {
                 if let Ok(h) = guard::open_game_priority(pr, gp) {
@@ -371,11 +390,13 @@ fn start(app: &AppHandle, st: &mut St, procs: &[Proc], s: &Settings, dirs: &[Str
             log(app, "info", &format!("اخترنا كرت الشاشة الأقوى لـ {}", g.name));
         }
     }
-    let what = match (powered, n) {
-        (true, 0) => "رفعنا وضع الطاقة.".to_string(),
-        (true, n) => format!("رفعنا وضع الطاقة وخففنا {n} عملية في الخلفية."),
-        (false, 0) => "لا يوجد ما يحتاج تخفيفاً الآن.".to_string(),
-        (false, n) => format!("خففنا {n} عملية في الخلفية."),
+    let what = match (powered, closed_n, n) {
+        (true, c @ 1.., _) => format!("رفعنا وضع الطاقة وأغلقنا {c} تطبيقاً في الخلفية بأمان (الوضع الأقصى)."),
+        (false, c @ 1.., _) => format!("أغلقنا {c} تطبيقاً في الخلفية بأمان (الوضع الأقصى)."),
+        (true, 0, 0) => "رفعنا وضع الطاقة.".to_string(),
+        (true, 0, n) => format!("رفعنا وضع الطاقة وخففنا {n} عملية في الخلفية."),
+        (false, 0, 0) => "لا يوجد ما يحتاج تخفيفاً الآن.".to_string(),
+        (false, 0, n) => format!("خففنا {n} عملية في الخلفية."),
     };
     let l = label(st);
     log(app, "ok", &format!("بدأ وضع اللعب: {l}. {what}"));
@@ -393,12 +414,16 @@ fn stop(app: &AppHandle, st: &mut St, why: &str) {
     st.manual = false;
     st.grace = None;
     st.failed.clear();
+    st.closed.clear();
     log(app, "info", &format!("{why}: {l}. المدة {mins} دقيقة، وأعدنا {n} عملية ووضع الطاقة كما كانت."));
     if let Some(s) = perf_summary(app) {
         log(app, "info", &s);
     }
     // Save post-game session report & log comparison against previous session.
     let e = engine(app);
+    e.autopilot.lock().unwrap().reset();
+    *e.session_mono.lock().unwrap() = None;
+    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
     let tr = std::mem::take(&mut *e.track.lock().unwrap());
     let bench_stats = e.bench.lock().unwrap().as_ref().and_then(|c| c.snapshot().stats);
     if let Some(exe) = primary_exe {
@@ -412,9 +437,13 @@ fn stop(app: &AppHandle, st: &mut St, why: &str) {
             max_gpu_temp_c: tr.max_gpu_temp_c,
             max_cpu_temp_c: tr.max_cpu_temp_c,
             thermal_events: tr.thermal_events,
+            mode: settings().boost_mode,
         };
         let summary = hush::advisor::format_post_game(&cur, prev.as_ref());
         log(app, "info", &format!("تقرير ما بعد اللعب ({l}): {summary}"));
+        if prev.as_ref().is_some_and(|p| p.avg_fps.is_some()) {
+            prof.prev_report = prev;
+        }
         prof.last_report = Some(cur);
         let _ = hush::profiles::save(Path::new(&exe), prof);
     }
@@ -428,6 +457,36 @@ pub fn recover(app: &AppHandle) {
         let _ = journal::clear();
         log(app, "warn", &format!("أُغلق Hush أثناء جلسة لعب، فأعدنا الإعدادات كما كانت ({n} عملية ووضع الطاقة)."));
     }
+}
+
+/// Applies a newly selected boost mode immediately — even mid-game!
+pub fn apply_live_mode(app: &AppHandle) {
+    let s = settings();
+    let gl = list();
+    let procs = procs::snapshot();
+    let e = engine(app);
+    let dirs = {
+        let lib = e.lib.lock().unwrap();
+        game_dirs(&lib, &gl)
+    };
+    let mut st = e.st.lock().unwrap();
+    if !st.j.active {
+        return;
+    }
+    st.failed.clear();
+    if s.boost_mode == "max_close" {
+        let c = close_bg(&mut st, &procs, &s, &dirs);
+        if c > 0 {
+            log(app, "ok", &format!("تم الترقية للوضع الأقصى أثناء اللعب: أُغلق {c} تطبيقاً في الخلفية."));
+        }
+    } else {
+        let n = ease(&mut st, &procs, &s, &dirs);
+        if n > 0 {
+            log(app, "info", &format!("تم التبديل أثناء اللعب: خُففت {n} عملية في الخلفية."));
+        }
+    }
+    drop(st);
+    changed(app);
 }
 
 pub fn set_manual(app: &AppHandle, on: bool) {
@@ -466,6 +525,9 @@ pub fn emergency_revert(app: &AppHandle, why: &str) {
     }
     drop(st);
     e.thermal.lock().unwrap().reset();
+    e.autopilot.lock().unwrap().reset();
+    *e.session_mono.lock().unwrap() = None;
+    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
     *e.bench.lock().unwrap() = None;
     changed(app);
 }
@@ -540,7 +602,11 @@ pub fn tick(app: &AppHandle) {
             if st.j.throttled.len() != n {
                 let _ = journal::save(&st.j);
             }
-            ease(&mut st, &procs, &s, &dirs);
+            if s.boost_mode == "max_close" {
+                close_bg(&mut st, &procs, &s, &dirs);
+            } else {
+                ease(&mut st, &procs, &s, &dirs);
+            }
             // Unplugged during the game.
             if st.j.power.is_some() && !s.battery && !power::ac().0 {
                 if let Some(pw) = st.j.power.take() {
@@ -626,6 +692,8 @@ pub fn run(app: AppHandle) {
                 let e = engine(&app);
                 *e.bench.lock().unwrap() = None;
                 e.thermal.lock().unwrap().reset();
+                e.autopilot.lock().unwrap().reset();
+                *e.session_mono.lock().unwrap() = None;
             } else {
                 // Thermal & sensor-loss fail-safe check (GPU 83° warn / 85° revert, CPU 90° revert).
                 let t = app.state::<crate::SensorsState>().0.lock().unwrap().sample();
@@ -668,6 +736,74 @@ pub fn run(app: AppHandle) {
                         notify(&app, "فشل قراءة الحساس", &msg);
                         std::thread::sleep(Duration::from_secs(2));
                         continue;
+                    }
+                }
+                // Closed-loop Adaptive Auto-Pilot tick: measures thermal stability & cooling capacity
+                // and applies safe factory-bounded hardware adjustments when the elevated helper is active.
+                {
+                    let s = settings();
+                    let e = engine(&app);
+                    let elapsed_s = {
+                        let mut mono = e.session_mono.lock().unwrap();
+                        let start = mono.get_or_insert_with(Instant::now);
+                        start.elapsed().as_secs()
+                    };
+                    let anti_cheat = e
+                        .st
+                        .lock()
+                        .unwrap()
+                        .games
+                        .iter()
+                        .any(|g| hush::hardware::has_anti_cheat(Path::new(&g.exe)));
+                    let caps = hush::gpu::capabilities();
+                    let prev_tier = e.autopilot.lock().unwrap().tier();
+                    let ap_action = e.autopilot.lock().unwrap().step(
+                        elapsed_s,
+                        s.smart_mode,
+                        &t,
+                        anti_cheat,
+                        s.auto_clock_boost,
+                        caps.default_power_w.map(|w| w.round() as u32),
+                        caps.max_power_w.map(|w| w.round() as u32),
+                    );
+                    let new_tier = e.autopilot.lock().unwrap().tier();
+                    if new_tier != prev_tier {
+                        let msg = match new_tier {
+                            hush::autopilot::PerfTier::Tier3MaxHeadroom => "الوضع الذكي: أثبت جهازك تبريداً ممتازاً — فُعّل المستوى 3 (أقصى أداء آمن)",
+                            hush::autopilot::PerfTier::Tier2Boosted => "الوضع الذكي: فُعّل المستوى 2 (أداء معزّز وتبريد استباقي)",
+                            hush::autopilot::PerfTier::Tier1Clean => "الوضع الذكي: يعمل على المستوى 1 (تخفيف الخلفية واستقرار الحرارة)",
+                            hush::autopilot::PerfTier::Tier0Base => "الوضع الذكي: رجوع للوضع الأساسي الآمن",
+                        };
+                        log(&app, "info", msg);
+                    }
+                    match ap_action {
+                        hush::autopilot::AutoPilotAction::Hold => {}
+                        hush::autopilot::AutoPilotAction::RevertToStock => {
+                            let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
+                        }
+                        hush::autopilot::AutoPilotAction::ApplyHardware {
+                            power_watts,
+                            gpu_fan_pct,
+                            core_offset_mhz,
+                            mem_offset_mhz,
+                        } => {
+                            if let Some(w) = power_watts {
+                                let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuPower { watts: w });
+                            }
+                            if let Some(pct) = gpu_fan_pct {
+                                let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuFan { pct });
+                            }
+                            if core_offset_mhz != 0 || mem_offset_mhz != 0 {
+                                if let Ok(hush::ipc::HelperResponse::PendingConfirm { .. }) =
+                                    hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuClocks {
+                                        core_mhz: core_offset_mhz,
+                                        mem_mhz: mem_offset_mhz,
+                                    })
+                                {
+                                    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::ConfirmGpuClocks);
+                                }
+                            }
+                        }
                     }
                 }
                 // Driver-crash detection: if GPU tuning is active and NVML reports GPU lost / reset,

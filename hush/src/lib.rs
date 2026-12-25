@@ -6,6 +6,8 @@
 //! Processes are listed from the kernel's process list, and the only call that opens
 //! another process lives in `guard.rs`, behind an allowlist of ordinary background apps.
 pub mod advisor;
+pub mod art;
+pub mod autopilot;
 pub mod bench;
 pub mod clean;
 pub mod diag;

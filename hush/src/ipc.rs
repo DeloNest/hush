@@ -52,6 +52,9 @@ pub enum HelperRequest {
     SetGpuClocks { core_mhz: i32, mem_mhz: i32 },
     ConfirmGpuClocks,
     RestoreBoardFansAuto,
+    StartFps { pid: u32 },
+    GetFps,
+    StopFps,
     RevertAll,
     Shutdown,
 }
@@ -69,6 +72,7 @@ pub enum HelperResponse {
     Pong { pid: u32, elevated: bool, pending_clock_confirm_s: Option<u64> },
     Probe { report: HardwareProbeReport },
     Sensors { telemetry: Box<Telemetry> },
+    FpsStatus { bench: crate::bench::BenchStatus },
     PendingConfirm { seconds: u64 },
     Ok,
     Error { message: String },
@@ -141,7 +145,8 @@ pub fn parse_request(line: &str) -> Result<HelperRequest, String> {
     let obj = val.as_object().ok_or("request must be a JSON object")?;
     let cmd = obj.get("cmd").and_then(|v| v.as_str()).ok_or("missing cmd")?;
     let expected_keys: &[&str] = match cmd {
-        "ping" | "probe_hardware" | "read_sensors" | "restore_gpu_fan" | "confirm_gpu_clocks" | "restore_board_fans_auto" | "revert_all" | "shutdown" => &["cmd"],
+        "ping" | "probe_hardware" | "read_sensors" | "restore_gpu_fan" | "confirm_gpu_clocks" | "restore_board_fans_auto" | "get_fps" | "stop_fps" | "revert_all" | "shutdown" => &["cmd"],
+        "start_fps" => &["cmd", "pid"],
         "set_gpu_power" => &["cmd", "watts"],
         "set_gpu_fan" => &["cmd", "pct"],
         "set_gpu_clocks" => &["cmd", "core_mhz", "mem_mhz"],
@@ -197,9 +202,11 @@ struct HelperState {
     orig_power_mw: Option<u32>,
     fan_modified: bool,
     clocks: ClockGuard,
+    fps: Option<crate::bench::NativeEtwCollector>,
 }
 
 fn revert_hw(st: &mut HelperState) {
+    st.fps = None;
     if st.clocks.core_mhz != 0 || st.clocks.mem_mhz != 0 {
         let _ = nvapi::set_clock_offsets(0, 0);
         st.clocks.clear();
@@ -458,6 +465,35 @@ fn handle_request(req: HelperRequest, state: &Arc<Mutex<HelperState>>, stop: &Ar
             let _ = crate::fans::restore(&crate::fans::SavedFan {
                 fancontrol_restore_config: Some("default.json".into()),
             });
+            HelperResponse::Ok
+        }
+        HelperRequest::StartFps { pid } => {
+            let mut g = state.lock().unwrap();
+            if let Some(col) = g.fps.as_ref() {
+                col.set_pid(pid);
+                HelperResponse::Ok
+            } else {
+                match crate::bench::NativeEtwCollector::start(pid) {
+                    Ok(col) => {
+                        g.fps = Some(col);
+                        HelperResponse::Ok
+                    }
+                    Err(message) => HelperResponse::Error { message },
+                }
+            }
+        }
+        HelperRequest::GetFps => {
+            let g = state.lock().unwrap();
+            let bench = g.fps.as_ref().map(|c| c.snapshot()).unwrap_or_else(|| crate::bench::BenchStatus {
+                state: "idle".into(),
+                pid: None,
+                presentmon_found: true,
+                stats: None,
+            });
+            HelperResponse::FpsStatus { bench }
+        }
+        HelperRequest::StopFps => {
+            state.lock().unwrap().fps = None;
             HelperResponse::Ok
         }
         HelperRequest::RevertAll => {

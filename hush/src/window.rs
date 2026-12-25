@@ -1,12 +1,37 @@
 //! Which process owns a window that covers its whole screen. Used only to suggest games
 //! that are not in a launcher library. Reads window geometry; never touches the process.
 use crate::util::*;
-use std::mem::{size_of, zeroed};
-use windows_sys::Win32::{
-    Foundation::RECT,
-    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
-    UI::WindowsAndMessaging::{GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect, GetWindowThreadProcessId},
+use std::{
+    collections::HashSet,
+    mem::{size_of, zeroed},
 };
+use windows_sys::Win32::{
+    Foundation::{BOOL, HWND, LPARAM, RECT},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONULL},
+    UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowRect,
+        GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible,
+    },
+};
+
+/// Returns the set of PIDs that currently own at least one visible titled top-level window.
+/// Used to distinguish real desktop applications from headless background services.
+pub fn visible_window_pids() -> HashSet<u32> {
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) != 0 && GetWindowTextLengthW(hwnd) > 0 {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != 0 {
+                let set = &mut *(lparam as *mut HashSet<u32>);
+                set.insert(pid);
+            }
+        }
+        1
+    }
+    let mut set = HashSet::new();
+    unsafe { EnumWindows(Some(cb), &mut set as *mut HashSet<u32> as LPARAM) };
+    set
+}
 
 pub fn fullscreen_pid() -> Option<u32> {
     unsafe {

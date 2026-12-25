@@ -101,6 +101,134 @@ pub fn open(p: &Proc, intent: Intent, allowed: &dyn Fn(&str) -> bool, game_dirs:
     Ok(h)
 }
 
+/// Critical Windows, driver, anti-cheat, launcher, and Hush processes that are NEVER closed
+/// even in Max/Close mode. User companion apps (Discord, Spotify, VoiceMeeter, OBS, browsers)
+/// are controlled by the user's `keep_running` list instead.
+const CRITICAL_NO_CLOSE: &[&str] = &[
+    // anti-cheat
+    "easyanticheat", "eac_", "eaanticheat", "beservice", "battleye", "be_", "bedaisy", "vgc", "vgk", "vgtray", "vanguard", "faceit",
+    "javelin", "xigncode", "xxd-", "gameguard", "gamemon", "npggsvc", "nprotect", "ricochet", "atvi-", "denuvo", "mhyprot", "acepanel", "sguard",
+    "pnkbstr", "punkbuster", "zakynthos", "wellbia", "uncheater",
+    // launchers and their helpers
+    "steam", "gameoverlayui", "epicgames", "epicweb", "epiconlineservices", "eosoverlay", "battle.net", "blizzard", "agent.exe", "eadesktop",
+    "eabackground", "eaconnect", "origin", "upc.exe", "ubisoft", "uplay", "riotclient", "leagueclient", "galaxyclient", "gog", "xboxpcapp",
+    "gamingservices", "gamebar", "gameinput", "rockstar", "launcher", "playnite", "heroic",
+    // drivers & hardware services (never kill display/audio/driver daemons)
+    "audiodg", "nvcontainer", "nvdisplay", "nvidia", "nvsphelper", "amdrs", "radeonsoftware", "atiecl", "atieclxx", "igfx", "intelgraphics",
+    "nahimic", "rtk", "realtek", "sonic", "ghub", "lghub", "icue", "razer", "steelseries", "armourycrate", "msiafterburner", "rtss",
+    // Windows OS & security
+    "explorer", "dwm", "csrss", "lsass", "winlogon", "services", "svchost", "smss", "wininit", "system", "registry", "fontdrvhost", "ctfmon",
+    "sihost", "taskhostw", "runtimebroker", "msmpeng", "mssense", "mpcmdrun", "nissrv", "securityhealth", "smartscreen", "msedgewebview2", "searchhost",
+    "startmenuexperiencehost", "shellexperiencehost", "textinputhost", "lockapp", "audiosrv", "conhost", "dllhost", "wudfhost", "spoolsv",
+    "taskmgr", "cmd.exe", "powershell", "pwsh", "windowsterminal", "openconsole",
+    // ourselves
+    "hush", "hisn",
+];
+
+pub fn critical_no_close(lname: &str) -> bool {
+    CRITICAL_NO_CLOSE.iter().any(|p| lname.starts_with(p))
+}
+
+/// Returns true if a running process is a user-level background app eligible to appear in the
+/// Keep-Running picker and be safely closed in Max/Close mode if the user did NOT keep it.
+pub fn is_closable_user_app(p: &Proc, game_dirs: &[String], active_game_pids: &[u32]) -> bool {
+    let lname = p.lname();
+    if p.pid <= 4 || p.pid == std::process::id() || active_game_pids.contains(&p.pid) {
+        return false;
+    }
+    if critical_no_close(&lname) {
+        return false;
+    }
+    let Some(path) = p.path.as_ref() else {
+        return false;
+    };
+    let key = path_key(path);
+    if game_dirs.iter().any(|d| key.starts_with(d.as_str())) {
+        return false;
+    }
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+    if key.starts_with(&dir_key(&PathBuf::from(windir))) {
+        return false;
+    }
+    // Never touch Windows system services under System32 / ProgramData\Microsoft\Windows Defender.
+    if key.contains("\\windows defender\\") || key.contains("\\microsoft\\edgewebview\\") {
+        return false;
+    }
+    true
+}
+
+/// Safely closes a non-system background app in Max/Close mode.
+/// Respects `keep_running`, `game_dirs`, `active_game_pids`, and all critical OS/driver/anti-cheat protections.
+/// Sends graceful `WM_CLOSE` to top-level windows first before falling back to `TerminateProcess`.
+pub fn close_background_app(
+    p: &Proc,
+    keep_running: &[String],
+    game_dirs: &[String],
+    active_game_pids: &[u32],
+) -> Res<()> {
+    let lname = p.lname();
+    if keep_running.iter().any(|k| k.eq_ignore_ascii_case(&lname)) {
+        return Err("kept by user".into());
+    }
+    if !is_closable_user_app(p, game_dirs, active_game_pids) {
+        return Err("protected".into());
+    }
+    let path = p.path.as_ref().ok_or("unknown path")?;
+    let key = path_key(path);
+
+    // 1. Try graceful WM_CLOSE on top-level windows belonging to this PID.
+    let sent_wm_close = send_wm_close_to_pid(p.pid);
+
+    let h = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
+            0,
+            p.pid,
+        )
+    };
+    if h.is_null() {
+        return Err("access denied".into());
+    }
+    let h = Handle(h);
+    if image_of(&h).map(|x| path_key(&x)) != Some(key) {
+        return Err("process changed".into());
+    }
+    if sent_wm_close {
+        // Give windowed apps up to 350ms to exit cleanly before terminating.
+        let waited = unsafe { WaitForSingleObject(h.0, 350) };
+        if waited == 0 {
+            return Ok(());
+        }
+    }
+    if unsafe { TerminateProcess(h.0, 0) } == 0 {
+        return Err("could not close".into());
+    }
+    Ok(())
+}
+
+fn send_wm_close_to_pid(target_pid: u32) -> bool {
+    use windows_sys::Win32::{
+        Foundation::{BOOL, HWND, LPARAM},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
+    };
+    struct Ctx {
+        pid: u32,
+        sent: bool,
+    }
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam as *mut Ctx);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == ctx.pid && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+            ctx.sent = true;
+        }
+        1
+    }
+    let mut ctx = Ctx { pid: target_pid, sent: false };
+    unsafe { EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM) };
+    ctx.sent
+}
+
 /// Ends a program the user asked to restart isolated. The same refusals as `open` apply
 /// (games, launchers, anti-cheat, Windows), and only the exact file the user picked.
 pub fn terminate(p: &Proc, expected: &std::path::Path, game_dirs: &[String]) -> Res<()> {
@@ -320,5 +448,21 @@ mod tests {
         ] {
             assert!(open(&p(n, path), Intent::Throttle, &yes, &games).is_err(), "{n} was not refused");
         }
+    }
+
+    #[test]
+    fn close_background_app_refuses_kept_and_protected() {
+        let p = |pid: u32, name: &str, path: &str| Proc { pid, ppid: 0, name: name.into(), path: Some(path.into()) };
+        let keep = vec!["discord.exe".into(), "spotify.exe".into()];
+        let games = vec!["d:\\games\\".to_string()];
+        let active_pids = vec![4242];
+        assert!(close_background_app(&p(100, "Discord.exe", "C:\\Users\\x\\AppData\\Local\\Discord\\Discord.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(101, "Spotify.exe", "C:\\Users\\x\\AppData\\Roaming\\Spotify\\Spotify.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(4242, "MyGame.exe", "C:\\Random\\MyGame.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(102, "hush-app.exe", "C:\\Program Files\\Hush\\hush-app.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(103, "steam.exe", "C:\\Program Files (x86)\\Steam\\steam.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(104, "EasyAntiCheat.exe", "C:\\EAC\\EasyAntiCheat.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(105, "notepad.exe", "C:\\Windows\\System32\\notepad.exe"), &keep, &games, &active_pids).is_err());
+        assert!(close_background_app(&p(106, "helper.exe", "D:\\Games\\CoD\\helper.exe"), &keep, &games, &active_pids).is_err());
     }
 }

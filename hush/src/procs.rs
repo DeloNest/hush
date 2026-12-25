@@ -148,6 +148,90 @@ pub fn image(pid: u32) -> Option<PathBuf> {
     to_dos(&nt_image(pid)?)
 }
 
+/// Real product & vendor metadata read from an executable's Win32 Version Info resource.
+#[derive(Clone, Debug, Default)]
+pub struct ExeMeta {
+    pub description: Option<String>,
+    pub product: Option<String>,
+    pub company: Option<String>,
+}
+
+static META_CACHE: OnceLock<Mutex<HashMap<String, ExeMeta>>> = OnceLock::new();
+
+/// Reads `FileDescription`, `ProductName`, and `CompanyName` from a Windows `.exe` file on disk
+/// without opening or touching any running process. Cached per path.
+pub fn exe_meta(path: &std::path::Path) -> ExeMeta {
+    let key = path_key(path);
+    let cache = META_CACHE.get_or_init(Default::default);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return hit.clone();
+    }
+    let meta = read_pe_version_info(path);
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, meta.clone());
+    meta
+}
+
+fn read_pe_version_info(path: &std::path::Path) -> ExeMeta {
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    let wpath = wide(&path.to_string_lossy());
+    let mut handle = 0u32;
+    let size = unsafe { GetFileVersionInfoSizeW(wpath.as_ptr(), &mut handle) };
+    if size == 0 || size > 4 * 1024 * 1024 {
+        return ExeMeta::default();
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { GetFileVersionInfoW(wpath.as_ptr(), 0, size, buf.as_mut_ptr() as *mut c_void) } == 0 {
+        return ExeMeta::default();
+    }
+    // Discover translation (lang + codepage); fallback to US English Unicode (040904B0) & 040904E4.
+    let mut trans_ptr: *mut c_void = std::ptr::null_mut();
+    let mut trans_len = 0u32;
+    let mut langs = Vec::with_capacity(3);
+    if unsafe {
+        VerQueryValueW(
+            buf.as_ptr() as *const c_void,
+            wide("\\VarFileInfo\\Translation").as_ptr(),
+            &mut trans_ptr,
+            &mut trans_len,
+        )
+    } != 0
+        && !trans_ptr.is_null()
+        && trans_len >= 4
+    {
+        let pair = unsafe { std::slice::from_raw_parts(trans_ptr as *const u16, 2) };
+        langs.push(format!("{:04x}{:04x}", pair[0], pair[1]));
+    }
+    langs.push("040904b0".into());
+    langs.push("040904e4".into());
+
+    let query = |field: &str| -> Option<String> {
+        for lc in &langs {
+            let sub = wide(&format!("\\StringFileInfo\\{lc}\\{field}"));
+            let mut ptr: *mut c_void = std::ptr::null_mut();
+            let mut len = 0u32;
+            if unsafe { VerQueryValueW(buf.as_ptr() as *const c_void, sub.as_ptr(), &mut ptr, &mut len) } != 0
+                && !ptr.is_null()
+                && len > 1
+            {
+                let slice = unsafe { std::slice::from_raw_parts(ptr as *const u16, len as usize) };
+                let s = from_wide(slice).trim().to_string();
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        None
+    };
+
+    ExeMeta {
+        description: query("FileDescription"),
+        product: query("ProductName"),
+        company: query("CompanyName"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]

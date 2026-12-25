@@ -32,12 +32,13 @@ pub struct SessionReport {
     pub max_gpu_temp_c: Option<u32>,
     pub max_cpu_temp_c: Option<f64>,
     pub thermal_events: u32,
+    pub mode: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct GameProfile {
-    /// When true, Hisn never modifies the game process priority (mandatory default for anti-cheat games).
+    /// When true, Hush never modifies the game process priority (mandatory default for anti-cheat games).
     pub monitor_only: bool,
     pub priority: GamePriority,
     pub power: PowerTarget,
@@ -50,6 +51,7 @@ pub struct GameProfile {
     pub gpu_mode: crate::gpu::GpuMode,
     /// Optional FanControl profile name (Stage 5).
     pub fan_profile: Option<String>,
+    pub prev_report: Option<SessionReport>,
     pub last_report: Option<SessionReport>,
 }
 
@@ -64,6 +66,7 @@ impl Default for GameProfile {
             afterburner_restore_slot: 1,
             gpu_mode: crate::gpu::GpuMode::Stock,
             fan_profile: None,
+            prev_report: None,
             last_report: None,
         }
     }
@@ -132,6 +135,7 @@ mod tests {
             afterburner_restore_slot: 1,
             gpu_mode: crate::gpu::GpuMode::Balanced,
             fan_profile: Some("Gaming".into()),
+            prev_report: None,
             last_report: None,
         };
         let s = serde_json::to_string(&p).unwrap();

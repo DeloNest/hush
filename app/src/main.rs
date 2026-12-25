@@ -37,6 +37,12 @@ pub struct Settings {
     pub clean_auto: bool,
     pub auto_update: bool,
     pub extra: Vec<String>,
+    pub smart_mode: hush::autopilot::SmartMode,
+    pub auto_clock_boost: bool,
+    /// "default" (throttle only), "max_close" (close unkept background apps), or "quiet".
+    pub boost_mode: String,
+    /// Lower-case exe names kept open alongside the game even in `max_close` mode.
+    pub keep_running: Vec<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -49,10 +55,14 @@ impl Default for Settings {
             suggest: true,
             notify: true,
             background: true,
-            theme: "system".into(),
+            theme: "dark".into(),
             clean_auto: false,
             auto_update: true,
             extra: vec![],
+            smart_mode: hush::autopilot::SmartMode::Auto,
+            auto_clock_boost: false,
+            boost_mode: "default".into(),
+            keep_running: vec![],
         }
     }
 }
@@ -152,7 +162,7 @@ pub fn log_at(app: &AppHandle, level: &str, text: &str, path: &Path) {
     let e = Event { time: now(), level: level.into(), text: safe(text), path: safe(&path.to_string_lossy()) };
     if (level == "warn" || level == "bad") && settings().notify {
         let name = safe(&path.file_name().unwrap_or_default().to_string_lossy());
-        let _ = app.notification().builder().title("حصن").body(if name.is_empty() { e.text.clone() } else { format!("{}
+        let _ = app.notification().builder().title("Hush").body(if name.is_empty() { e.text.clone() } else { format!("{}
 {name}", e.text) }).show();
     }
     if let (Ok(d), Ok(j)) = (appdir(), serde_json::to_string(&e)) {
@@ -179,7 +189,7 @@ pub fn tray_state(app: &AppHandle, active: bool, label: &str) {
         let _ = i.set_text(if active { "إيقاف وضع اللعب" } else { "تفعيل وضع اللعب الآن" });
     }
     if let Some(t) = app.tray_by_id("hush") {
-        let _ = t.set_tooltip(Some(if active { format!("حصن · وضع اللعب يعمل · {}", safe(label)) } else { "حصن".into() }));
+        let _ = t.set_tooltip(Some(if active { format!("Hush · وضع اللعب يعمل · {}", safe(label)) } else { "Hush".into() }));
     }
 }
 
@@ -197,6 +207,7 @@ struct Snapshot {
     games: Vec<engine::Running>,
     power: bool,
     eased: Vec<Eased>,
+    closed: Vec<String>,
     settings: Settings,
     autostart: bool,
     version: String,
@@ -215,7 +226,7 @@ fn snapshot(app: AppHandle) -> Res<Snapshot> {
         *by.entry(t.name.clone()).or_default() += 1;
     }
     let mut eased: Vec<Eased> = by.into_iter().map(|(name, count)| Eased { name: safe(&name), count }).collect();
-    eased.sort_by(|a, b| b.count.cmp(&a.count));
+    eased.sort_by_key(|a| std::cmp::Reverse(a.count));
     let mut games = st.games.clone();
     games.dedup_by(|a, b| a.name == b.name);
     for g in &mut games {
@@ -228,6 +239,7 @@ fn snapshot(app: AppHandle) -> Res<Snapshot> {
         games,
         power: st.j.power.is_some(),
         eased,
+        closed: st.closed.clone(),
         settings: settings(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
         version: app.package_info().version.to_string(),
@@ -296,8 +308,284 @@ fn games(app: AppHandle, rescan: bool) -> Res<GamesView> {
     Ok(GamesView { games: out, scanning: e.scanning.load(Ordering::SeqCst) })
 }
 
+#[derive(Serialize)]
+struct AppGroup {
+    /// Unique group key (for apps: exe name; for grouped services: vendor/source key).
+    id: String,
+    /// Human-readable real name (e.g. "Helium", "Spotify", "Apple", "VMware").
+    name: String,
+    /// Optional source/vendor label or member service list summary.
+    source: String,
+    /// All lower-case `.exe` names covered by this group (toggling keeps/releases all of them).
+    exes: Vec<String>,
+    /// Representative `.exe` path for extracting the real app icon.
+    path: String,
+    /// Total running process count in this group.
+    instances: usize,
+    /// True if all `exes` in this group are currently in `settings.keep_running`.
+    kept: bool,
+    /// True if this is a background service group rather than a desktop app.
+    is_service: bool,
+}
+
+#[derive(Serialize)]
+struct RunningAppsView {
+    apps: Vec<AppGroup>,
+    services: Vec<AppGroup>,
+    /// Saved `keep_running` exe names that are NOT currently running (only if the user saved them).
+    saved_inactive: Vec<String>,
+}
+
+/// Known tray/utility desktop apps that may sit in the system tray without an open window.
+const KNOWN_TRAY_APPS: &[&str] = &[
+    "eartrumpet.exe", "twinkle tray.exe", "fxsound.exe", "spotify.exe", "discord.exe",
+    "voicemeeter.exe", "voicemeeterpro.exe", "voicemeeter8.exe", "obs64.exe", "obs32.exe",
+    "telegram.exe", "whatsapp.exe", "whatsapp.root.exe", "slack.exe", "notion.exe",
+    "snippingtool.exe", "sharex.exe", "greenshot.exe", "powertoys.exe", "everything.exe",
+    "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "arc.exe", "zen.exe",
+];
+
+fn clean_vendor(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    for suffix in [
+        ", Inc.", " Inc.", ", Inc", " Inc", ", LLC", " LLC", " Corporation", " Corp.", " Corp",
+        " Co., Ltd.", " Co.,Ltd.", " Ltd.", " Ltd", " Limited", " Software", " GmbH", " B.V.",
+        " Electronics", " Technologies", " Technology",
+    ] {
+        if let Some(stripped) = s.strip_suffix(suffix) {
+            s = stripped.trim().to_string();
+        }
+    }
+    if s.eq_ignore_ascii_case("apple computer") {
+        return "Apple".into();
+    }
+    if s.to_lowercase().contains("vmware") {
+        return "VMware".into();
+    }
+    if s.to_lowercase().contains("samsung") {
+        return "Samsung".into();
+    }
+    if s.to_lowercase().contains("cloudflare") {
+        return "Cloudflare".into();
+    }
+    if s.to_lowercase().contains("zerotier") {
+        return "ZeroTier".into();
+    }
+    safe(&s)
+}
+
+/// Extracts a clean display name for a desktop app using PE Version Info (fixing forks like Helium -> chrome.exe).
+fn real_app_name(path: &Path, meta: &hush::procs::ExeMeta) -> String {
+    let exe_l = path.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // For Chromium forks (e.g. Helium running as chrome.exe), prefer ProductName or parent folder over "chrome".
+    if exe_l == "chrome.exe" {
+        if let Some(p) = meta.product.as_deref().filter(|x| !x.is_empty() && !x.eq_ignore_ascii_case("chromium")) {
+            return safe(p);
+        }
+        if let Some(d) = meta.description.as_deref().filter(|x| !x.is_empty() && !x.eq_ignore_ascii_case("chromium")) {
+            return safe(d);
+        }
+        // Check ancestor folder name (e.g. ...\Helium\Application\chrome.exe -> "Helium").
+        for anc in path.ancestors().skip(1).take(3) {
+            if let Some(f) = anc.file_name().map(|s| s.to_string_lossy().to_string()) {
+                if !matches!(f.to_lowercase().as_str(), "application" | "bin" | "program files" | "program files (x86)" | "local" | "programs") {
+                    return safe(&f);
+                }
+            }
+        }
+    }
+    // Prefer short, clean ProductName or FileDescription if not generic.
+    for cand in [meta.product.as_deref(), meta.description.as_deref()].into_iter().flatten() {
+        let c = cand.trim();
+        if !c.is_empty() && c.len() <= 36 && !c.to_lowercase().contains("electron") && !c.to_lowercase().contains("host process") {
+            return safe(c);
+        }
+    }
+    pretty_name(path)
+}
+
+/// Determines the logical source/vendor name for grouping background services.
+fn service_source_name(path: &Path, exe_l: &str, meta: &hush::procs::ExeMeta) -> String {
+    if exe_l.starts_with("apple") || exe_l.starts_with("ipod") || exe_l.starts_with("itunes") || exe_l == "mdnsresponder.exe" {
+        return "Apple".into();
+    }
+    if exe_l.starts_with("vmware") {
+        return "VMware".into();
+    }
+    if exe_l.starts_with("ss_conn_") {
+        return "Samsung".into();
+    }
+    if exe_l.contains("antigravity") || path.to_string_lossy().to_lowercase().contains("antigravity") {
+        return "Antigravity".into();
+    }
+    if exe_l.contains("codex") || exe_l.contains("cowork") {
+        return "AI / Dev Services".into();
+    }
+    if let Some(comp) = meta.company.as_deref().filter(|x| !x.trim().is_empty()) {
+        let c = clean_vendor(comp);
+        if !c.is_empty() && !c.eq_ignore_ascii_case("unknown") {
+            return c;
+        }
+    }
+    if let Some(prod) = meta.product.as_deref().filter(|x| !x.trim().is_empty() && x.len() <= 32) {
+        return safe(prod);
+    }
+    // Fallback to top-level install folder under Program Files / AppData\Local.
+    let s = path.to_string_lossy();
+    let lower = s.to_lowercase();
+    for root in ["\\program files\\", "\\program files (x86)\\", "\\appdata\\local\\", "\\appdata\\roaming\\"] {
+        if let Some(pos) = lower.find(root) {
+            let rest = &s[pos + root.len()..];
+            if let Some(folder) = rest.split('\\').next().filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("programs")) {
+                return safe(folder);
+            }
+        }
+    }
+    pretty_name(path)
+}
+
 #[tauri::command(async)]
-fn game_play(app: AppHandle, id: String) -> Res<()> {
+fn running_apps(app: AppHandle) -> RunningAppsView {
+    let s = settings();
+    let gl = list();
+    let procs = hush::procs::snapshot();
+    let win_pids = hush::window::visible_window_pids();
+    let e = engine::engine(&app);
+    let (dirs, active_pids) = {
+        let lib = e.lib.lock().unwrap();
+        let st = e.st.lock().unwrap();
+        (engine::game_dirs(&lib, &gl), st.games.iter().map(|g| g.pid).collect::<Vec<_>>())
+    };
+
+    // First pass: find which exe names have at least one visible window (multi-process apps like Helium/Spotify/Antigravity).
+    let mut app_exes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for p in &procs {
+        let exe = p.lname();
+        if win_pids.contains(&p.pid) || KNOWN_TRAY_APPS.contains(&exe.as_str()) {
+            app_exes.insert(exe);
+        }
+    }
+
+    struct SvcAccum {
+        src: String,
+        path: String,
+        exes: Vec<String>,
+        names: Vec<String>,
+        instances: usize,
+    }
+    let mut apps_map: BTreeMap<String, AppGroup> = BTreeMap::new();
+    let mut svc_map: BTreeMap<String, SvcAccum> = BTreeMap::new();
+    let mut active_exe_set: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for p in &procs {
+        if !hush::guard::is_closable_user_app(p, &dirs, &active_pids) {
+            continue;
+        }
+        let Some(path) = p.path.as_deref() else { continue };
+        let exe = p.lname();
+        active_exe_set.insert(exe.clone());
+        let path_str = path.to_string_lossy().to_string();
+        let meta = hush::procs::exe_meta(path);
+
+        if app_exes.contains(&exe) {
+            let name = real_app_name(path, &meta);
+            let vendor = meta.company.as_deref().map(clean_vendor).unwrap_or_default();
+            let kept = s.keep_running.iter().any(|k| k.eq_ignore_ascii_case(&exe));
+            apps_map
+                .entry(exe.clone())
+                .and_modify(|g| g.instances += 1)
+                .or_insert(AppGroup {
+                    id: format!("app:{exe}"),
+                    name,
+                    source: vendor,
+                    exes: vec![exe],
+                    path: path_str,
+                    instances: 1,
+                    kept,
+                    is_service: false,
+                });
+        } else {
+            let src = service_source_name(path, &exe, &meta);
+            let key = src.to_lowercase();
+            let pretty = pretty_name(path);
+            let entry = svc_map.entry(key).or_insert_with(|| SvcAccum {
+                src,
+                path: path_str.clone(),
+                exes: vec![],
+                names: vec![],
+                instances: 0,
+            });
+            if !entry.exes.contains(&exe) {
+                entry.exes.push(exe);
+            }
+            if !entry.names.iter().any(|n| n.eq_ignore_ascii_case(&pretty)) {
+                entry.names.push(pretty);
+            }
+            entry.instances += 1;
+        }
+    }
+
+    let mut apps: Vec<AppGroup> = apps_map.into_values().collect();
+    apps.sort_by(|a, b| b.kept.cmp(&a.kept).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+
+    let mut services: Vec<AppGroup> = svc_map
+        .into_iter()
+        .map(|(k, acc)| {
+            let kept = !acc.exes.is_empty() && acc.exes.iter().all(|x| s.keep_running.iter().any(|k| k.eq_ignore_ascii_case(x)));
+            let source = if acc.names.len() <= 3 {
+                acc.names.join("، ")
+            } else {
+                format!("{}، {} (+{} خدمات)", acc.names[0], acc.names[1], acc.names.len() - 2)
+            };
+            AppGroup {
+                id: format!("svc:{k}"),
+                name: acc.src,
+                source,
+                exes: acc.exes,
+                path: acc.path,
+                instances: acc.instances,
+                kept,
+                is_service: true,
+            }
+        })
+        .collect();
+    services.sort_by(|a, b| b.kept.cmp(&a.kept).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+
+    let saved_inactive: Vec<String> = s
+        .keep_running
+        .iter()
+        .filter(|k| !active_exe_set.contains(&k.to_lowercase()))
+        .cloned()
+        .collect();
+
+    RunningAppsView { apps, services, saved_inactive }
+}
+
+#[tauri::command(async)]
+fn set_boost_mode(app: AppHandle, mode: String) -> Res<()> {
+    let smart = match mode.as_str() {
+        "default" => hush::autopilot::SmartMode::Auto,
+        "max_close" => hush::autopilot::SmartMode::MaxSafe,
+        "quiet" => hush::autopilot::SmartMode::Quiet,
+        _ => return Err("وضع غير معروف".into()),
+    };
+    let mut s = settings();
+    s.boost_mode = mode;
+    s.smart_mode = smart;
+    {
+        let _l = lock();
+        save_json(&appdir()?.join("settings.json"), &s)?;
+    }
+    engine::apply_live_mode(&app);
+    let _ = app.emit("changed", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn game_play(app: AppHandle, id: String, mode: Option<String>) -> Res<()> {
+    if let Some(m) = mode {
+        let _ = set_boost_mode(app.clone(), m);
+    }
     let e = engine::engine(&app);
     let found = e.lib.lock().unwrap().get(&id).cloned();
     let (name, key, launch) = match found {
@@ -338,36 +626,97 @@ fn game_reveal(app: AppHandle, id: String) -> Res<()> {
     Ok(())
 }
 
+#[derive(Serialize, Clone)]
+struct GameArt {
+    url: String,
+    is_cover: bool,
+}
+
 /// Cover picture or icon as a data URL, cached for the session.
+/// Priority: custom cover -> local launcher cover -> auto-fetched HD Steam CDN cover (cached on disk) -> .exe icon.
 #[tauri::command(async)]
-fn game_art(app: AppHandle, id: String) -> Option<String> {
+fn game_art(app: AppHandle, id: String) -> Option<GameArt> {
     let cache = app.state::<ArtCache>();
     if let Some(v) = cache.0.lock().unwrap().get(&id) {
         return v.clone();
     }
     let g = engine::engine(&app).lib.lock().unwrap().get(&id).cloned();
+    let custom_game = if g.is_none() {
+        list().custom.into_iter().find(|c| c.path == id)
+    } else {
+        None
+    };
+    let name = g
+        .as_ref()
+        .map(|x| x.name.clone())
+        .or_else(|| custom_game.as_ref().map(|c| c.name.clone()))
+        .unwrap_or_default();
+
     let v = (|| {
+        // 1. User-selected custom cover
+        if let Some((b, mime)) = hush::art::load_custom_cover(&id) {
+            return Some(GameArt {
+                url: format!("data:{mime};base64,{}", base64(&b)),
+                is_cover: true,
+            });
+        }
+        // 2. Launcher's local cover image on disk
         if let Some(a) = g.as_ref().and_then(|g| g.art.clone()) {
             if let Ok(b) = fs::read(&a) {
-                if b.len() < 4 << 20 {
-                    return Some(format!("data:image/jpeg;base64,{}", base64(&b)));
+                if let Some(mime) = hush::art::detect_mime(&b) {
+                    return Some(GameArt {
+                        url: format!("data:{mime};base64,{}", base64(&b)),
+                        is_cover: true,
+                    });
                 }
             }
         }
+        // 3. Auto-fetched HD cover from Steam Store CDN (cached locally in %LOCALAPPDATA%\Hush\art_cache)
+        if !name.is_empty() {
+            if let Some((b, mime)) = hush::art::fetch_or_cached_cover(&name) {
+                return Some(GameArt {
+                    url: format!("data:{mime};base64,{}", base64(&b)),
+                    is_cover: true,
+                });
+            }
+        }
+        // 4. Fallback: crisp .exe icon
         let exe = match &g {
             Some(g) => g.exe.clone()?,
-            None => list().custom.into_iter().find(|c| c.path == id)?.path,
+            None => custom_game.map(|c| c.path)?,
         };
-        hush::icon::png(Path::new(&exe), 256).map(|b| format!("data:image/png;base64,{}", base64(&b)))
+        hush::icon::png(Path::new(&exe), 256).map(|b| GameArt {
+            url: format!("data:image/png;base64,{}", base64(&b)),
+            is_cover: false,
+        })
     })();
     cache.0.lock().unwrap().insert(id, v.clone());
     v
 }
+
+#[tauri::command(async)]
+fn game_set_art(app: AppHandle, id: String) -> Res<bool> {
+    let Some(p) = app
+        .dialog()
+        .file()
+        .set_title("اختر صورة غلاف اللعبة")
+        .add_filter("صور", &["jpg", "jpeg", "png", "webp"])
+        .blocking_pick_file()
+    else {
+        return Ok(false);
+    };
+    let p = p.into_path().map_err(|e| e.to_string())?;
+    hush::art::save_custom_cover(&id, &p)?;
+    app.state::<ArtCache>().0.lock().unwrap().remove(&id);
+    let _ = app.emit("changed", ());
+    Ok(true)
+}
+
 /// A program's own icon for its card; read from the file, never by running it.
 #[tauri::command(async)]
 fn prog_icon(app: AppHandle, path: String) -> Option<String> {
     let k = format!("p:{}", path.to_lowercase());
-    let cache = app.state::<ArtCache>();
+    let cache = app.state::<IconCache>();
     if let Some(v) = cache.0.lock().unwrap().get(&k) {
         return v.clone();
     }
@@ -375,8 +724,20 @@ fn prog_icon(app: AppHandle, path: String) -> Option<String> {
     cache.0.lock().unwrap().insert(k, v.clone());
     v
 }
-struct ArtCache(Mutex<std::collections::HashMap<String, Option<String>>>);
+struct ArtCache(Mutex<std::collections::HashMap<String, Option<GameArt>>>);
+struct IconCache(Mutex<std::collections::HashMap<String, Option<String>>>);
 pub struct SensorsState(pub Mutex<hush::sensors::SensorHub>);
+
+#[derive(Serialize)]
+struct FpsCompare {
+    game_name: String,
+    before_fps: Option<f64>,
+    before_low1: Option<f64>,
+    after_fps: f64,
+    after_low1: Option<f64>,
+    delta_pct: Option<f64>,
+    mode: String,
+}
 
 #[derive(Serialize)]
 struct LiveTelemetry {
@@ -385,6 +746,9 @@ struct LiveTelemetry {
     bench: hush::bench::BenchStatus,
     conflicts: Vec<hush::hardware::ConflictTool>,
     anti_cheat_games: Vec<String>,
+    autopilot: hush::autopilot::AutoPilotView,
+    helper_connected: bool,
+    fps_compare: Option<FpsCompare>,
 }
 
 #[tauri::command(async)]
@@ -398,26 +762,70 @@ fn live_telemetry(app: AppHandle, hub: tauri::State<'_, SensorsState>) -> LiveTe
     let e = engine::engine(&app);
     let bench = match e.bench.lock().unwrap().as_ref() {
         Some(c) => c.snapshot(),
-        None => {
-            let found = hush::bench::find_presentmon().is_some();
-            hush::bench::BenchStatus {
-                state: if found { "idle" } else { "unavailable" }.into(),
-                pid: None,
-                presentmon_found: found,
-                stats: None,
-            }
-        }
+        None => hush::bench::BenchStatus {
+            state: "idle".into(),
+            pid: None,
+            presentmon_found: true,
+            stats: None,
+        },
     };
-    let anti_cheat_games: Vec<String> = e
-        .st
-        .lock()
-        .unwrap()
-        .games
-        .iter()
-        .filter(|g| hush::hardware::has_anti_cheat(Path::new(&g.exe)))
-        .map(|g| g.name.clone())
-        .collect();
-    LiveTelemetry { hardware, sensors, bench, conflicts, anti_cheat_games }
+    let (gaming, anti_cheat_games): (bool, Vec<String>) = {
+        let st = e.st.lock().unwrap();
+        let ac = st
+            .games
+            .iter()
+            .filter(|g| hush::hardware::has_anti_cheat(Path::new(&g.exe)))
+            .map(|g| g.name.clone())
+            .collect();
+        (st.j.active, ac)
+    };
+    let helper_connected = matches!(
+        hush::ipc::send_request(&hush::ipc::HelperRequest::Ping),
+        Ok(hush::ipc::HelperResponse::Pong { .. })
+    );
+    let autopilot = e.autopilot.lock().unwrap().view(
+        settings().smart_mode,
+        &hardware,
+        &sensors,
+        gaming,
+        !anti_cheat_games.is_empty(),
+        helper_connected,
+    );
+    // Find the most recent game session with recorded FPS to display Before/After comparison.
+    let fps_compare = hush::profiles::load_all()
+        .into_iter()
+        .filter_map(|(k, p)| {
+            let last = p.last_report?;
+            let after_fps = last.avg_fps?;
+            let before_fps = p.prev_report.as_ref().and_then(|r| r.avg_fps);
+            let before_low1 = p.prev_report.as_ref().and_then(|r| r.low_1_pct_fps);
+            let delta_pct = before_fps.filter(|&b| b > 1.0).map(|b| ((after_fps - b) / b) * 100.0);
+            Some((
+                last.timestamp,
+                FpsCompare {
+                    game_name: pretty_name(Path::new(&k)),
+                    before_fps,
+                    before_low1,
+                    after_fps,
+                    after_low1: last.low_1_pct_fps,
+                    delta_pct,
+                    mode: last.mode,
+                },
+            ))
+        })
+        .max_by_key(|(ts, _)| *ts)
+        .map(|(_, c)| c);
+
+    LiveTelemetry {
+        hardware,
+        sensors,
+        bench,
+        conflicts,
+        anti_cheat_games,
+        autopilot,
+        helper_connected,
+        fps_compare,
+    }
 }
 
 fn base64(b: &[u8]) -> String {
@@ -820,6 +1228,12 @@ fn save_settings(app: AppHandle, value: Settings, autostart: bool) -> Res<()> {
     v.extra = v.extra.iter().map(|x| x.to_lowercase()).filter(|x| x.ends_with(".exe") && !x.contains(['\\', '/']) && x.len() < 80).collect();
     v.extra.sort();
     v.extra.dedup();
+    v.keep_running = v.keep_running.iter().map(|x| x.to_lowercase()).filter(|x| x.ends_with(".exe") && !x.contains(['\\', '/']) && x.len() < 80).collect();
+    v.keep_running.sort();
+    v.keep_running.dedup();
+    if !matches!(v.boost_mode.as_str(), "default" | "max_close" | "quiet") {
+        v.boost_mode = "default".into();
+    }
     {
         let _l = lock();
         save_json(&appdir()?.join("settings.json"), &v)?;
@@ -899,9 +1313,10 @@ fn main() {
         .manage(TrayItem(Mutex::new(None)))
         .manage(update::Updates::default())
         .manage(ArtCache(Mutex::new(Default::default())))
+        .manage(IconCache(Mutex::new(Default::default())))
         .manage(SensorsState(Mutex::new(hush::sensors::SensorHub::new())))
         .invoke_handler(tauri::generate_handler![
-            snapshot, boost, prog_icon, games, game_add, game_play, game_art, game_hide, game_reveal, game_remove, fan_headers_get, fan_headers_save, hw_restore_board_fans, hw_helper_start, hw_helper_status, hw_set_gpu_power, hw_set_gpu_fan, hw_restore_gpu_fan, hw_set_gpu_clocks, hw_confirm_gpu_clocks, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, reveal, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
+            snapshot, boost, running_apps, set_boost_mode, prog_icon, games, game_add, game_play, game_art, game_set_art, game_hide, game_reveal, game_remove, fan_headers_get, fan_headers_save, hw_restore_board_fans, hw_helper_start, hw_helper_status, hw_set_gpu_power, hw_set_gpu_fan, hw_restore_gpu_fan, hw_set_gpu_clocks, hw_confirm_gpu_clocks, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, reveal, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
         ])
         .setup(|app| {
             let h = app.handle().clone();
