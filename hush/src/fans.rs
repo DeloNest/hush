@@ -166,9 +166,171 @@ pub fn restore(saved: &SavedFan) -> Res<()> {
     Ok(())
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HeaderRole {
+    /// Default for all motherboard headers: NEVER touched by Hush (stays on BIOS Auto).
+    #[default]
+    Unassigned,
+    CaseFan,
+    RadiatorFan,
+    /// AIO / water pump: locked strictly to BIOS Auto or 100% — NEVER lowered.
+    Pump,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PumpMode {
+    #[default]
+    BiosAuto,
+    Full100,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(default)]
+pub struct HeaderConfig {
+    pub id: String,
+    pub label: String,
+    pub role: HeaderRole,
+    pub pump_mode: PumpMode,
+    /// Safe minimum duty (%) for case/radiator fans (hard-clamped to >= 30%).
+    pub min_duty_pct: u8,
+}
+
+impl Default for HeaderConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: String::new(),
+            role: HeaderRole::Unassigned,
+            pump_mode: PumpMode::BiosAuto,
+            min_duty_pct: 35,
+        }
+    }
+}
+
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderTarget {
+    BiosAuto,
+    Duty(u8),
+}
+
+pub const SAFE_CASE_FAN_MIN_PCT: u8 = 30;
+pub const SAFE_RAD_FAN_MIN_PCT: u8 = 35;
+
+/// Computes the safe target for a single motherboard header, enforcing all safety invariants:
+/// - `Unassigned` -> ALWAYS `BiosAuto` (never touched).
+/// - `Pump` -> ALWAYS `BiosAuto` or `Duty(100)` (NEVER lowered below 100%).
+/// - `CaseFan`/`RadiatorFan` -> `max(CPU, GPU)` with hysteresis and safe floor; `BiosAuto` on sensor loss.
+pub fn safe_target_for_header(
+    cfg: &HeaderConfig,
+    ctrl: &mut FanController,
+    cpu_temp_c: Option<f64>,
+    gpu_temp_c: Option<f64>,
+) -> HeaderTarget {
+    match cfg.role {
+        HeaderRole::Unassigned => HeaderTarget::BiosAuto,
+        HeaderRole::Pump => match cfg.pump_mode {
+            PumpMode::BiosAuto => HeaderTarget::BiosAuto,
+            PumpMode::Full100 => HeaderTarget::Duty(100),
+        },
+        HeaderRole::CaseFan | HeaderRole::RadiatorFan => {
+            let floor = match cfg.role {
+                HeaderRole::RadiatorFan => cfg.min_duty_pct.max(SAFE_RAD_FAN_MIN_PCT),
+                _ => cfg.min_duty_pct.max(SAFE_CASE_FAN_MIN_PCT),
+            };
+            match ctrl.evaluate(cpu_temp_c, gpu_temp_c) {
+                FanTarget::BiosAuto => HeaderTarget::BiosAuto,
+                FanTarget::Duty { fan_pct, .. } => HeaderTarget::Duty(fan_pct.max(floor).min(100)),
+            }
+        }
+    }
+}
+
+fn headers_file() -> Res<PathBuf> {
+    Ok(state()?.join("fan_headers.json"))
+}
+
+pub fn default_headers() -> Vec<HeaderConfig> {
+    (1..=5)
+        .map(|i| HeaderConfig {
+            id: format!("fan_{i}"),
+            label: format!("منفذ اللوحة #{i}"),
+            role: HeaderRole::Unassigned,
+            pump_mode: PumpMode::BiosAuto,
+            min_duty_pct: 35,
+        })
+        .collect()
+}
+
+pub fn load_headers() -> Vec<HeaderConfig> {
+    let saved: Vec<HeaderConfig> = headers_file().and_then(|f| load_json(&f)).unwrap_or_default();
+    if saved.is_empty() {
+        default_headers()
+    } else {
+        saved
+    }
+}
+
+pub fn save_headers(mut list: Vec<HeaderConfig>) -> Res<()> {
+    for h in &mut list {
+        if h.role == HeaderRole::Pump {
+            h.min_duty_pct = 100;
+        } else {
+            h.min_duty_pct = h.min_duty_pct.clamp(SAFE_CASE_FAN_MIN_PCT, 100);
+        }
+    }
+    let _l = lock();
+    save_json(&headers_file()?, &list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unassigned_header_is_never_touched_and_pump_never_drops_below_100() {
+        let mut ctrl = FanController::default();
+        let unassigned = HeaderConfig {
+            id: "fan_1".into(),
+            label: "Fan 1".into(),
+            role: HeaderRole::Unassigned,
+            ..Default::default()
+        };
+        assert_eq!(safe_target_for_header(&unassigned, &mut ctrl, Some(80.0), Some(80.0)), HeaderTarget::BiosAuto);
+
+        let pump_full = HeaderConfig {
+            id: "fan_2".into(),
+            label: "AIO Pump".into(),
+            role: HeaderRole::Pump,
+            pump_mode: PumpMode::Full100,
+            min_duty_pct: 20, // even if someone passed 20, pump MUST stay 100%!
+        };
+        assert_eq!(safe_target_for_header(&pump_full, &mut ctrl, Some(30.0), Some(30.0)), HeaderTarget::Duty(100));
+
+        let pump_bios = HeaderConfig {
+            id: "fan_3".into(),
+            label: "AIO Pump BIOS".into(),
+            role: HeaderRole::Pump,
+            pump_mode: PumpMode::BiosAuto,
+            min_duty_pct: 100,
+        };
+        assert_eq!(safe_target_for_header(&pump_bios, &mut ctrl, Some(80.0), Some(80.0)), HeaderTarget::BiosAuto);
+    }
+
+    #[test]
+    fn case_and_radiator_fans_respect_safe_floor_and_sensor_loss() {
+        let mut ctrl = FanController::default();
+        let case_fan = HeaderConfig {
+            id: "fan_4".into(),
+            label: "Case".into(),
+            role: HeaderRole::CaseFan,
+            min_duty_pct: 10, // below safe floor -> clamped to 30%
+            ..Default::default()
+        };
+        assert_eq!(safe_target_for_header(&case_fan, &mut ctrl, Some(35.0), Some(40.0)), HeaderTarget::Duty(40));
+        assert_eq!(safe_target_for_header(&case_fan, &mut ctrl, None, None), HeaderTarget::BiosAuto);
+    }
 
     #[test]
     fn default_curve_matches_spec_and_pump_is_always_100() {

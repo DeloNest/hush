@@ -7,10 +7,14 @@
 use crate::{hardware, procs::Proc, profiles::GamePriority, util::*};
 use std::path::PathBuf;
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, FILETIME, HANDLE},
+    Foundation::{CloseHandle, LocalFree, FILETIME, HANDLE},
+    Security::{
+        Authorization::ConvertSidToStringSidW, GetTokenInformation, TokenElevation, TokenUser, TOKEN_QUERY, TOKEN_USER,
+    },
     System::Threading::{
-        GetPriorityClass, GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass, TerminateProcess, WaitForSingleObject,
-        ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+        GetCurrentProcess, GetPriorityClass, GetProcessTimes, OpenProcess, OpenProcessToken, QueryFullProcessImageNameW,
+        SetPriorityClass, TerminateProcess, WaitForSingleObject, ABOVE_NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS,
+        INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
     },
 };
 
@@ -194,6 +198,52 @@ pub fn restore_game_priority(p: &Proc, created_time: u64, orig_prior: u32) -> bo
         return false;
     }
     unsafe { SetPriorityClass(h.0, orig_prior) != 0 }
+}
+
+/// Returns the current process user's SID string (e.g. `S-1-5-21-...`) for per-user Named Pipe DACLs.
+pub fn current_user_sid() -> Res<String> {
+    use std::ptr::null_mut;
+    unsafe {
+        let mut tok: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return Err("OpenProcessToken failed".into());
+        }
+        let mut needed = 0u32;
+        GetTokenInformation(tok, TokenUser, null_mut(), 0, &mut needed);
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(tok, TokenUser, buf.as_mut_ptr() as _, needed, &mut needed) != 0;
+        CloseHandle(tok);
+        if !ok {
+            return Err("GetTokenInformation(TokenUser) failed".into());
+        }
+        let tu = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut s_ptr = null_mut();
+        if ConvertSidToStringSidW(tu.User.Sid, &mut s_ptr) == 0 {
+            return Err("ConvertSidToStringSidW failed".into());
+        }
+        let mut n = 0usize;
+        while *s_ptr.add(n) != 0 {
+            n += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(s_ptr, n));
+        LocalFree(s_ptr as _);
+        Ok(sid)
+    }
+}
+
+/// Returns true if the current process is running elevated (Administrator).
+pub fn is_elevated() -> bool {
+    use std::ptr::null_mut;
+    unsafe {
+        let mut tok: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let (mut v, mut n) = (0u32, 0u32);
+        let ok = GetTokenInformation(tok, TokenElevation, &mut v as *mut _ as _, 4, &mut n) != 0;
+        CloseHandle(tok);
+        ok && v != 0
+    }
 }
 
 /// Blocks until `pid` exits. Used solely by the standalone boost watchdog to restore

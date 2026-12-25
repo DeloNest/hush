@@ -536,6 +536,103 @@ struct BoostToolsStatus {
 }
 
 #[tauri::command(async)]
+fn fan_headers_get() -> Vec<hush::fans::HeaderConfig> {
+    hush::fans::load_headers()
+}
+
+#[tauri::command(async)]
+fn fan_headers_save(app: AppHandle, headers: Vec<hush::fans::HeaderConfig>) -> Res<()> {
+    hush::fans::save_headers(headers)?;
+    log(&app, "info", "حُفظت إعدادات منافذ المراوح والمضخة");
+    let _ = app.emit("changed", ());
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn hw_restore_board_fans(app: AppHandle) -> Res<()> {
+    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RestoreBoardFansAuto);
+    log(&app, "info", "أُرجعت جميع منافذ مراوح اللوحة الأم إلى BIOS Auto");
+    Ok(())
+}
+
+#[tauri::command(async)]
+fn hw_helper_start() -> Res<()> {
+    hush::ipc::launch_elevated_helper()
+}
+
+#[tauri::command(async)]
+fn hw_helper_status() -> hush::ipc::HelperResponse {
+    match hush::ipc::send_request(&hush::ipc::HelperRequest::Ping) {
+        Ok(r) => r,
+        Err(message) => hush::ipc::HelperResponse::Error { message },
+    }
+}
+
+#[tauri::command(async)]
+fn hw_set_gpu_power(app: AppHandle, watts: u32) -> Res<()> {
+    match hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuPower { watts })? {
+        hush::ipc::HelperResponse::Ok => {
+            log(&app, "info", &format!("تم ضبط حد طاقة كرت الشاشة إلى {watts}W"));
+            Ok(())
+        }
+        hush::ipc::HelperResponse::Error { message } => Err(message),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command(async)]
+fn hw_set_gpu_fan(app: AppHandle, pct: u32) -> Res<()> {
+    match hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuFan { pct })? {
+        hush::ipc::HelperResponse::Ok => {
+            log(&app, "info", &format!("تم ضبط مروحة كرت الشاشة إلى {pct}%"));
+            Ok(())
+        }
+        hush::ipc::HelperResponse::Error { message } => Err(message),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command(async)]
+fn hw_restore_gpu_fan(app: AppHandle) -> Res<()> {
+    match hush::ipc::send_request(&hush::ipc::HelperRequest::RestoreGpuFan)? {
+        hush::ipc::HelperResponse::Ok => {
+            log(&app, "info", "تم إرجاع مروحة كرت الشاشة للوضع التلقائي (Auto)");
+            Ok(())
+        }
+        hush::ipc::HelperResponse::Error { message } => Err(message),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command(async)]
+fn hw_set_gpu_clocks(app: AppHandle, core_mhz: i32, mem_mhz: i32) -> Res<Option<u64>> {
+    match hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuClocks { core_mhz, mem_mhz })? {
+        hush::ipc::HelperResponse::PendingConfirm { seconds } => {
+            log(&app, "info", &format!("طُبّقت إزاحة التردد (نواة {core_mhz:+} MHz / ذاكرة {mem_mhz:+} MHz) — بانتظار التأكيد خلال {seconds} ثانية"));
+            Ok(Some(seconds))
+        }
+        hush::ipc::HelperResponse::Ok => {
+            log(&app, "info", "تمت إعادة إزاحة الترددات إلى 0 MHz");
+            Ok(None)
+        }
+        hush::ipc::HelperResponse::Error { message } => Err(message),
+        _ => Ok(None),
+    }
+}
+
+#[tauri::command(async)]
+fn hw_confirm_gpu_clocks(app: AppHandle) -> Res<()> {
+    match hush::ipc::send_request(&hush::ipc::HelperRequest::ConfirmGpuClocks)? {
+        hush::ipc::HelperResponse::Ok => {
+            log(&app, "ok", "تم تأكيد استقرار إزاحة الترددات");
+            Ok(())
+        }
+        hush::ipc::HelperResponse::Error { message } => Err(message),
+        _ => Ok(()),
+    }
+}
+
+#[tauri::command(async)]
 fn hw_probe() -> hush::ipc::HardwareProbeReport {
     hush::ipc::HardwareProbeReport {
         nvapi: hush::nvapi::probe(),
@@ -592,8 +689,9 @@ fn game_profile_set(app: AppHandle, exe: String, profile: hush::profiles::GamePr
 #[tauri::command(async)]
 fn revert_all(app: AppHandle) -> Res<()> {
     engine::emergency_revert(&app, "أُرجع كل شيء بطلبك");
+    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
     let _ = tweaks::restore_all();
-    log(&app, "info", "تم إرجاع كل إعدادات وضع اللعب والتحسينات إلى حالتها الأصلية");
+    log(&app, "info", "تم إرجاع كل إعدادات وضع اللعب والكرت والمراوح والتحسينات إلى حالتها الأصلية");
     let _ = app.emit("changed", ());
     Ok(())
 }
@@ -782,6 +880,12 @@ fn main() {
         }
         return;
     }
+    if args.get(1).is_some_and(|a| a == "--hw-helper") {
+        if let Some(p) = args.get(2).and_then(|p| p.parse().ok()) {
+            hush::ipc::run_helper(p);
+        }
+        return;
+    }
     migrate_from_merged();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
@@ -797,7 +901,7 @@ fn main() {
         .manage(ArtCache(Mutex::new(Default::default())))
         .manage(SensorsState(Mutex::new(hush::sensors::SensorHub::new())))
         .invoke_handler(tauri::generate_handler![
-            snapshot, boost, prog_icon, games, game_add, game_play, game_art, game_hide, game_reveal, game_remove, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, reveal, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
+            snapshot, boost, prog_icon, games, game_add, game_play, game_art, game_hide, game_reveal, game_remove, fan_headers_get, fan_headers_save, hw_restore_board_fans, hw_helper_start, hw_helper_status, hw_set_gpu_power, hw_set_gpu_fan, hw_restore_gpu_fan, hw_set_gpu_clocks, hw_confirm_gpu_clocks, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, reveal, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
         ])
         .setup(|app| {
             let h = app.handle().clone();

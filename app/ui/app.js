@@ -75,7 +75,7 @@ async function go(p) {
   document.querySelector("main").scrollTop = 0;
   const e = $("page"); e.classList.remove("in"); void e.offsetWidth; e.classList.add("in");
 }
-let tele = null, advice = [], boostTools = null, abResult = null;
+let tele = null, advice = [], boostTools = null, hwProbe = null, helperSt = null, fanHeaders = [], clockConfirmLeft = 0, abResult = null;
 const base = (p) => p.split("\\").pop();
 function updateCard() {
   const u = S.update;
@@ -478,11 +478,114 @@ function boostToolsSection() {
   ];
 }
 
+function builtInGpuSection() {
+  if (!boostTools) return [];
+  const g = boostTools.gpu, nv = hwProbe ? hwProbe.nvapi : null;
+  const connected = helperSt && helperSt.status === "pong";
+  const minW = Math.round(g.min_power_w || 70), maxW = Math.round(g.max_power_w || 120), defW = Math.round(g.default_power_w || maxW);
+  const canPower = g.nvml_available && minW < maxW;
+  const canFan = nv && nv.fan_control_api_present;
+  const canClk = nv && nv.clock_offset_api_present;
+
+  const pRange = el("input", { type: "range", min: String(minW), max: String(maxW), value: String(defW), disabled: !connected || !canPower });
+  const pVal = el("span", { class: "sub", style: "min-width:44px" }, defW + "W");
+  pRange.oninput = () => { pVal.textContent = pRange.value + "W"; };
+
+  const fRange = el("input", { type: "range", min: "30", max: "100", value: "60", disabled: !connected || !canFan });
+  const fVal = el("span", { class: "sub", style: "min-width:44px" }, "60%");
+  fRange.oninput = () => { fVal.textContent = fRange.value + "%"; };
+
+  const cIn = el("input", { type: "number", min: "-200", max: "150", step: "15", value: "0", disabled: !connected || !canClk, style: "width:76px;padding:5px 8px;border-radius:6px;background:var(--card);color:var(--fg);border:1px solid var(--line)" });
+  const mIn = el("input", { type: "number", min: "-500", max: "600", step: "50", value: "0", disabled: !connected || !canClk, style: "width:76px;padding:5px 8px;border-radius:6px;background:var(--card);color:var(--fg);border:1px solid var(--line)" });
+
+  const startHelper = async () => {
+    try {
+      await invoke("hw_helper_start");
+      toast("تم طلب صلاحية المدير للمساعد المرفوع…");
+      setTimeout(async () => { helperSt = await invoke("hw_helper_status").catch(() => null); refresh(false); }, 1800);
+    } catch (e) { toast(String(e)); }
+  };
+
+  const applyClocks = async () => {
+    try {
+      const secs = await invoke("hw_set_gpu_clocks", { coreMhz: Number(cIn.value), memMhz: Number(mIn.value) });
+      if (secs) {
+        clockConfirmLeft = secs;
+        toast(`طُبّقت الإزاحة — أكّد الاستقرار خلال ${secs} ثانية وإلا ستعود تلقائياً`);
+      } else {
+        clockConfirmLeft = 0;
+        toast("أُعيدت الإزاحة إلى 0 MHz");
+      }
+      refresh(false);
+    } catch (e) { toast(String(e)); }
+  };
+
+  return [
+    el("h2", {}, "تحكم كرت الشاشة المدمج (بديل Afterburner)"),
+    group(
+      row("shield", "المساعد المرفوع للتحكم بالعتاد",
+        connected ? `متصل (PID ${helperSt.pid}) · يتحكم بالكرت بأمان ويعيد كل شيء عند الإغلاق أو السكون`
+          : "الواجهة تعمل كمستخدم عادي. فعّل المساعد المرفوع لتمكين ضبط الطاقة والمروحة والترددات مباشرة.",
+        connected ? badge("ok", "متصل") : btn("p", "power", "تفعيل التحكم المباشر", startHelper)),
+      row("power", "حد الطاقة (ضمن حدود المصنع المقروءة)",
+        canPower ? `النطاق المصنعي لكرتك: ${minW}W – ${maxW}W (الافتراضي ${defW}W)` : "غير مدعوم على هذا الكرت",
+        el("div", { class: "row tight", style: "gap:8px" }, pRange, pVal,
+          btn("b", null, "تطبيق", () => call("hw_set_gpu_power", { watts: Number(pRange.value) }, `تم ضبط الطاقة إلى ${pRange.value}W`), { disabled: !connected || !canPower }))),
+      row("speed", "مروحة كرت الشاشة المدمجة (NVAPI)",
+        nv ? nv.fan_control_note : "جاري فحص قدرات NVAPI…",
+        el("div", { class: "row tight", style: "gap:8px" }, fRange, fVal,
+          btn("b", null, "تطبيق", () => call("hw_set_gpu_fan", { pct: Number(fRange.value) }, `مروحة الكرت ${fRange.value}%`), { disabled: !connected || !canFan }),
+          btn("b", null, "تلقائي", () => call("hw_restore_gpu_fan", {}, "أُرجعت مروحة الكرت للوضع التلقائي"), { disabled: !connected || !canFan }))),
+      row("gpu", "إزاحة الترددات (مع تراجع تلقائي 15 ثانية)",
+        nv ? nv.clock_offset_note : "جاري فحص قدرات NVAPI…",
+        el("div", { class: "row tight", style: "gap:6px;flex-wrap:wrap" },
+          el("span", { class: "sub" }, "نواة:"), cIn,
+          el("span", { class: "sub" }, "ذاكرة:"), mIn,
+          btn("b", null, "تطبيق", applyClocks, { disabled: !connected || !canClk }))),
+      clockConfirmLeft > 0 && row(ic("warn", "ic cwarn", true), "تأكيد استقرار الترددات",
+        `سيتم التراجع تلقائياً إلى 0 MHz خلال ${clockConfirmLeft} ثانية ما لم تؤكد الاستقرار.`,
+        btn("p", "ok", "تأكيد الاستقرار", async () => { await call("hw_confirm_gpu_clocks", {}, "تم تأكيد الاستقرار"); clockConfirmLeft = 0; refresh(false); })),
+    ),
+  ];
+}
+
+function builtInBoardFansSection() {
+  const pw = hwProbe ? hwProbe.pawnio : null;
+  const roleOpts = [
+    ["unassigned", "غير معرّف (BIOS Auto — لا يُلمس)"],
+    ["pump", "مضخة مائية (مقفلة 100% / BIOS — ممنوع تخفيضها)"],
+    ["case_fan", "مروحة كيس (منحنى max(CPU,GPU) · حد أدنى 30%)"],
+    ["radiator_fan", "مروحة راديتر (منحنى max(CPU,GPU) · حد أدنى 35%)"],
+  ];
+  const saveRole = async (idx, role) => {
+    const next = fanHeaders.map((h, i) => i === idx ? { ...h, role, pump_mode: role === "pump" ? "bios_auto" : h.pump_mode } : h);
+    fanHeaders = next;
+    await call("fan_headers_save", { headers: next }, role === "pump" ? "تم قفل المنفذ كمضخة (لن تُخفّض أبداً)" : "حُفظ تعريف المنفذ");
+  };
+  return [
+    el("h2", {}, "تحكم مراوح اللوحة الأم المدمج (PawnIO — بلا WinRing0)"),
+    group(
+      row("shield", "حالة تعريف PawnIO الموقّع",
+        pw ? `${pw.dll_loaded ? `PawnIOLib v${pw.version || "?"}` : "PawnIO غير مثبّت"} · ${pw.access_note}` : "جاري الفحص…",
+        pw && pw.dll_loaded ? badge("ok", "PawnIO جاهز") : badge("off", "غير مثبّت")),
+      row(ic("warn", "ic cwarn", true), "تنبيه مهم حول مضخة التبريد المائي (AIO Pump)",
+        "تبقى جميع المنافذ على BIOS Auto ولا يُلمس أي منفذ غير معرّف. عرّف منفذ المضخة (مثل SYS_FAN_PUMP / CPU_OPT) كـ «مضخة مائية» لقفله نهائياً.",
+        btn("b", "undo", "إرجاع كل المراوح لـ BIOS", () => call("hw_restore_board_fans", {}, "أُرجعت كل المراوح إلى BIOS Auto"))),
+      ...fanHeaders.map((h, idx) => row("speed", h.label,
+        h.role === "pump" ? "مقفلة كمضخة (BIOS / 100% فقط — ممنوع تخفيضها)" : h.role === "unassigned" ? "غير معرّف — يعمل بتحكم BIOS Auto ولا يُلمس" : "يتبع منحنى max(CPU, GPU) مع Hysteresis",
+        el("select", {
+          style: "padding:6px 8px;border-radius:6px;background:var(--card);color:var(--fg);border:1px solid var(--line);max-width:250px",
+          onchange: (e) => saveRole(idx, e.target.value),
+        }, ...roleOpts.map(([v, t]) => { const o = el("option", { value: v }, t); if (h.role === v) o.selected = true; return o; })))),
+    ),
+  ];
+}
+
 function tune() {
   const head = el("h1", { class: "top" }, "التحسينات");
   if (!facts || !tw) return [head, el("div", { class: "prog" })];
   const [list, changed] = tw;
-  return [head, ...boostToolsSection(),
+  return [head, ...builtInGpuSection(), ...builtInBoardFansSection(), ...boostToolsSection(),
     el("div", { class: "h2" }, el("h2", {}, "فحص الجهاز"), icon("scan", "فحص من جديد", async () => { facts = await invoke("diagnose"); boostTools = await invoke("boost_tools_status").catch(() => boostTools); refresh(); })),
     group(...checks().sort((a, b) => ["warn", "info", "ok"].indexOf(a[0]) - ["warn", "info", "ok"].indexOf(b[0])).map(checkRow)),
     ...cleanSection(),
@@ -555,7 +658,7 @@ async function refresh(full) {
     if (page === "games") loads.push(invoke("games", { rescan: false }).then((x) => (gamesList = x)));
     if (page === "tune" || (page === "home" && (full || !facts))) loads.push(invoke("diagnose").then((x) => (facts = x)));
     if (page === "tune") loads.push(invoke("tweaks_list").then((x) => (tw = x)));
-    if (page === "tune" && (full || !cleanInfo)) loads.push(invoke("clean_status").then((x) => (cleanInfo = x)), invoke("boost_tools_status").then((x) => (boostTools = x)).catch(() => {}));
+    if (page === "tune" && (full || !cleanInfo)) loads.push(invoke("clean_status").then((x) => (cleanInfo = x)), invoke("boost_tools_status").then((x) => (boostTools = x)).catch(() => {}), invoke("hw_probe").then((x) => (hwProbe = x)).catch(() => {}), invoke("fan_headers_get").then((x) => (fanHeaders = x)).catch(() => {}), invoke("hw_helper_status").then((x) => { helperSt = x; clockConfirmLeft = x && x.pending_clock_confirm_s != null ? x.pending_clock_confirm_s : 0; }).catch(() => {}));
     if (page === "act") loads.push(invoke("events").then((x) => (evs = x)));
     if (page === "home") loads.push(invoke("live_telemetry").then((x) => (tele = x)).catch(() => {}), invoke("settings_advice").then((x) => (advice = x)).catch(() => {}));
     if (page === "set" && !cats.length) loads.push(invoke("categories").then((x) => (cats = x)));

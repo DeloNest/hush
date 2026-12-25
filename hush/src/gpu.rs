@@ -171,6 +171,32 @@ pub fn apply(
     }))
 }
 
+/// Sets a specific GPU power limit in watts strictly within factory NVML constraints.
+/// Reads min/max dynamically from the card (never hardcoded) and refuses if Afterburner is active.
+pub fn set_power_limit_watts(watts: u32, procs: &[Proc]) -> Res<u32> {
+    let conflicts = hardware::conflicting_tools(procs);
+    if let Some(c) = conflicts.iter().find(|c| c.scope == "gpu" || c.scope == "both") {
+        return Err(format!("مرفوض: {} يتحكم بالكرت حالياً. أغلقه أولاً لمنع التعارض.", c.name));
+    }
+    let nvml = Nvml::init().map_err(|e| format!("NVML غير متاح: {e}"))?;
+    let mut dev = nvml.device_by_index(0).map_err(|e| format!("لم يُعثر على كرت NVIDIA: {e}"))?;
+    let orig_mw = dev.power_management_limit().map_err(|e| format!("تعذّرت قراءة حد الطاقة: {e}"))?;
+    let c = dev.power_management_limit_constraints().map_err(|e| format!("حد الطاقة غير قابل للتعديل على هذا الكرت: {e}"))?;
+    let target_mw = watts.saturating_mul(1000);
+    if target_mw < c.min_limit || target_mw > c.max_limit {
+        return Err(format!(
+            "الحد المطلوب ({watts}W) خارج حدود المصنع المقروءة ({}W–{}W)",
+            c.min_limit / 1000,
+            c.max_limit / 1000
+        ));
+    }
+    dev.set_power_management_limit(target_mw).map_err(|e| match e {
+        NvmlError::NoPermission => "تعديل حد الطاقة يتطلب تشغيل المساعد المرفوع (صلاحية مدير)".to_string(),
+        other => format!("فشل تعديل حد الطاقة عبر NVML: {other}"),
+    })?;
+    Ok(orig_mw)
+}
+
 /// Restores whatever `apply` changed (Afterburner stock slot and/or NVML original power limit).
 pub fn restore(saved: &SavedGpu) -> Res<()> {
     let mut err: Option<String> = None;
