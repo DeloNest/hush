@@ -421,13 +421,22 @@ fn handle_request(req: HelperRequest, state: &Arc<Mutex<HelperState>>, stop: &Ar
                 Err(message) => HelperResponse::Error { message },
             }
         }
-        HelperRequest::SetGpuFan { pct } => match nvapi::set_fan_speed(pct) {
-            Ok(()) => {
-                state.lock().unwrap().fan_modified = true;
-                HelperResponse::Ok
+        HelperRequest::SetGpuFan { pct } => {
+            let all = procs::snapshot();
+            let conflicts = crate::hardware::conflicting_tools(&all);
+            if let Some(c) = conflicts.iter().find(|c| c.scope == "gpu" || c.scope == "fan" || c.scope == "both") {
+                return HelperResponse::Error {
+                    message: format!("مرفوض: {} يتحكم بالمراوح أو الكرت حالياً.", c.name),
+                };
             }
-            Err(message) => HelperResponse::Error { message },
-        },
+            match nvapi::set_fan_speed(pct) {
+                Ok(()) => {
+                    state.lock().unwrap().fan_modified = true;
+                    HelperResponse::Ok
+                }
+                Err(message) => HelperResponse::Error { message },
+            }
+        }
         HelperRequest::RestoreGpuFan => match nvapi::restore_fan_auto() {
             Ok(()) => {
                 state.lock().unwrap().fan_modified = false;

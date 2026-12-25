@@ -116,6 +116,12 @@ const CRITICAL_NO_CLOSE: &[&str] = &[
     // drivers & hardware services (never kill display/audio/driver daemons)
     "audiodg", "nvcontainer", "nvdisplay", "nvidia", "nvsphelper", "amdrs", "radeonsoftware", "atiecl", "atieclxx", "igfx", "intelgraphics",
     "nahimic", "rtk", "realtek", "sonic", "ghub", "lghub", "icue", "razer", "steelseries", "armourycrate", "msiafterburner", "rtss",
+    // VPNs & networking tunnels (closing these breaks internet/game connectivity!)
+    "cloudflared", "warp-svc", "cloudflare", "zerotier", "wireguard", "tailscale", "openvpn", "nordvpn", "expressvpn", "protonvpn", "mullvad",
+    "exitlag", "mudfish", "hamachi", "radmin", "clash", "v2ray",
+    // Work / creative / recording apps where force-closing risks losing unsaved user work
+    "winword", "excel", "powerpnt", "onenote", "outlook", "olk.exe", "code.exe", "devenv", "idea64", "pycharm64", "antigravity",
+    "notepad++", "sublime_text", "photoshop", "premiere", "afterfx", "davinci", "blender", "obs64", "obs32",
     // Windows OS & security
     "explorer", "dwm", "csrss", "lsass", "winlogon", "services", "svchost", "smss", "wininit", "system", "registry", "fontdrvhost", "ctfmon",
     "sihost", "taskhostw", "runtimebroker", "msmpeng", "mssense", "mpcmdrun", "nissrv", "securityhealth", "smartscreen", "msedgewebview2", "searchhost",
@@ -157,9 +163,11 @@ pub fn is_closable_user_app(p: &Proc, game_dirs: &[String], active_game_pids: &[
     true
 }
 
-/// Safely closes a non-system background app in Max/Close mode.
-/// Respects `keep_running`, `game_dirs`, `active_game_pids`, and all critical OS/driver/anti-cheat protections.
-/// Sends graceful `WM_CLOSE` to top-level windows first before falling back to `TerminateProcess`.
+/// Safely closes a windowed desktop background app in Max/Close mode.
+/// - Respects `keep_running`, `game_dirs`, `active_game_pids`, and all critical OS/driver/VPN/work/anti-cheat protections.
+/// - NEVER force-kills (`TerminateProcess`) desktop apps: sends graceful `WM_CLOSE` ONLY and waits up to 1.5s.
+///   If an app has unsaved work or ignores `WM_CLOSE`, it is left open safely (caller can throttle it instead).
+/// - NEVER closes headless background services (processes without a visible top-level window).
 pub fn close_background_app(
     p: &Proc,
     keep_running: &[String],
@@ -173,43 +181,36 @@ pub fn close_background_app(
     if !is_closable_user_app(p, game_dirs, active_game_pids) {
         return Err("protected".into());
     }
+
+    // Graceful WM_CLOSE ONLY on visible top-level windows owned by this PID (never force-kill!).
+    let sent_wm_close = send_wm_close_to_pid(p.pid);
+    if !sent_wm_close {
+        return Err("no visible window (service/helper left alone)".into());
+    }
+
     let path = p.path.as_ref().ok_or("unknown path")?;
     let key = path_key(path);
-
-    // 1. Try graceful WM_CLOSE on top-level windows belonging to this PID.
-    let sent_wm_close = send_wm_close_to_pid(p.pid);
-
-    let h = unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
-            0,
-            p.pid,
-        )
-    };
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE, 0, p.pid) };
     if h.is_null() {
-        return Err("access denied".into());
+        return Ok(());
     }
     let h = Handle(h);
     if image_of(&h).map(|x| path_key(&x)) != Some(key) {
-        return Err("process changed".into());
+        return Ok(());
     }
-    if sent_wm_close {
-        // Give windowed apps up to 350ms to exit cleanly before terminating.
-        let waited = unsafe { WaitForSingleObject(h.0, 350) };
-        if waited == 0 {
-            return Ok(());
-        }
+    // Wait up to 1500ms for a clean, data-safe exit. If it stays open (e.g., unsaved work dialog), do NOT kill it.
+    let waited = unsafe { WaitForSingleObject(h.0, 1500) };
+    if waited == 0 {
+        Ok(())
+    } else {
+        Err("app declined graceful close (kept safe)".into())
     }
-    if unsafe { TerminateProcess(h.0, 0) } == 0 {
-        return Err("could not close".into());
-    }
-    Ok(())
 }
 
 fn send_wm_close_to_pid(target_pid: u32) -> bool {
     use windows_sys::Win32::{
         Foundation::{BOOL, HWND, LPARAM},
-        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE},
+        UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE},
     };
     struct Ctx {
         pid: u32,
@@ -219,7 +220,7 @@ fn send_wm_close_to_pid(target_pid: u32) -> bool {
         let ctx = &mut *(lparam as *mut Ctx);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == ctx.pid && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
+        if pid == ctx.pid && IsWindowVisible(hwnd) != 0 && PostMessageW(hwnd, WM_CLOSE, 0, 0) != 0 {
             ctx.sent = true;
         }
         1
@@ -464,5 +465,10 @@ mod tests {
         assert!(close_background_app(&p(104, "EasyAntiCheat.exe", "C:\\EAC\\EasyAntiCheat.exe"), &keep, &games, &active_pids).is_err());
         assert!(close_background_app(&p(105, "notepad.exe", "C:\\Windows\\System32\\notepad.exe"), &keep, &games, &active_pids).is_err());
         assert!(close_background_app(&p(106, "helper.exe", "D:\\Games\\CoD\\helper.exe"), &keep, &games, &active_pids).is_err());
+        // VPNs and creative/work apps must NEVER be closable even if not in keep_running
+        assert!(!is_closable_user_app(&p(107, "cloudflared.exe", "C:\\Program Files\\Cloudflare\\cloudflared.exe"), &games, &active_pids));
+        assert!(!is_closable_user_app(&p(108, "zerotier-one.exe", "C:\\ProgramData\\ZeroTier\\zerotier-one.exe"), &games, &active_pids));
+        assert!(!is_closable_user_app(&p(109, "WINWORD.EXE", "C:\\Program Files\\Microsoft Office\\WINWORD.EXE"), &games, &active_pids));
+        assert!(!is_closable_user_app(&p(110, "Code.exe", "C:\\Users\\x\\AppData\\Local\\Programs\\VS Code\\Code.exe"), &games, &active_pids));
     }
 }

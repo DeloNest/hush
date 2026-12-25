@@ -377,26 +377,26 @@ impl AutoPilot {
     fn emit_tier_action(
         &mut self,
         gpu_c: Option<f64>,
-        allow_clock_boost: bool,
+        _allow_clock_boost: bool,
         default_power_w: Option<u32>,
         max_power_w: Option<u32>,
     ) -> AutoPilotAction {
+        // Hard safety rule: Auto-Pilot NEVER applies automatic GPU clock overclocking
+        // (avoids TDR driver crashes on factory-OC cards). Only factory-bounded power
+        // limit and sensor-verified proactive GPU cooling are ever touched automatically.
         let target = match self.tier {
             PerfTier::Tier0Base | PerfTier::Tier1Clean => {
                 return self.emit_revert();
             }
             PerfTier::Tier2Boosted => {
                 let pwr = max_power_w.or(default_power_w);
-                // Proactive fan curve during gaming: keep card cool before it throttles.
                 let fan = proactive_gpu_fan(gpu_c, 70, 85);
-                let (c, m) = if allow_clock_boost { (45, 150) } else { (0, 0) };
-                (pwr, fan, c, m)
+                (pwr, fan, 0, 0)
             }
             PerfTier::Tier3MaxHeadroom => {
                 let pwr = max_power_w.or(default_power_w);
                 let fan = proactive_gpu_fan(gpu_c, 80, 92);
-                let (c, m) = if allow_clock_boost { (75, 250) } else { (0, 0) };
-                (pwr, fan, c, m)
+                (pwr, fan, 0, 0)
             }
         };
 
@@ -648,5 +648,21 @@ mod tests {
         let a2 = ap.step(0, SmartMode::MaxSafe, &sample(55, 55.0, 98), true, true, Some(120), Some(120));
         assert_eq!(ap.tier(), PerfTier::Tier1Clean);
         assert_eq!(a2, AutoPilotAction::Hold);
+    }
+
+    #[test]
+    fn autopilot_never_overclocks_and_never_touches_fan_without_temp() {
+        let mut ap = AutoPilot::new();
+        let mut no_temp = sample(60, 60.0, 95);
+        no_temp.gpu.temp_c = None;
+        let act = ap.step(0, SmartMode::MaxSafe, &no_temp, false, true, Some(120), Some(120));
+        match act {
+            AutoPilotAction::ApplyHardware { gpu_fan_pct, core_offset_mhz, mem_offset_mhz, .. } => {
+                assert_eq!(gpu_fan_pct, None, "must not control GPU fan without live temp sensor");
+                assert_eq!(core_offset_mhz, 0, "auto-pilot must never auto-overclock core");
+                assert_eq!(mem_offset_mhz, 0, "auto-pilot must never auto-overclock mem");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
     }
 }

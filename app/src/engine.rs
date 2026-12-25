@@ -70,6 +70,8 @@ pub struct Engine {
     pub thermal: Mutex<hush::watchdog::ThermalMonitor>,
     pub autopilot: Mutex<hush::autopilot::AutoPilot>,
     pub session_mono: Mutex<Option<Instant>>,
+    pub gpu_caps: std::sync::OnceLock<hush::gpu::GpuCapabilities>,
+    pub hw_helper_touched: std::sync::atomic::AtomicBool,
     pub track: Mutex<SessionTrack>,
 }
 
@@ -338,10 +340,12 @@ fn start(app: &AppHandle, st: &mut St, procs: &[Proc], s: &Settings, dirs: &[Str
             Err(e) => log(app, "warn", &format!("لم نغيّر وضع الطاقة: {e}")),
         }
     }
+    // One-shot graceful close at session start in Max mode; any apps that stayed open (or have unsaved work) are gently throttled.
     let closed_n = close_bg(st, procs, s, dirs);
-    let n = if s.boost_mode != "max_close" && profile.throttle_bg { ease(st, procs, s, dirs) } else { 0 };
-    // Raise game CPU priority ONLY for non-anti-cheat offline games when configured in profile.
-    if !profile.monitor_only && profile.priority != hush::profiles::GamePriority::Default {
+    let n = if profile.throttle_bg { ease(st, procs, s, dirs) } else { 0 };
+    // Hard anti-cheat safety: NEVER open a handle to a game process if ANY anti-cheat is detected in folder OR running in Windows!
+    let ac_active = profile.monitor_only || hush::hardware::anti_cheat_running(procs);
+    if !ac_active && profile.priority != hush::profiles::GamePriority::Default {
         for g in &st.games {
             let gp = Path::new(&g.exe);
             if let Some(pr) = procs.iter().find(|p| p.pid == g.pid) {
@@ -422,6 +426,7 @@ fn stop(app: &AppHandle, st: &mut St, why: &str) {
     // Save post-game session report & log comparison against previous session.
     let e = engine(app);
     e.autopilot.lock().unwrap().reset();
+    e.hw_helper_touched.store(false, std::sync::atomic::Ordering::SeqCst);
     *e.session_mono.lock().unwrap() = None;
     let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
     let tr = std::mem::take(&mut *e.track.lock().unwrap());
@@ -526,6 +531,7 @@ pub fn emergency_revert(app: &AppHandle, why: &str) {
     drop(st);
     e.thermal.lock().unwrap().reset();
     e.autopilot.lock().unwrap().reset();
+    e.hw_helper_touched.store(false, std::sync::atomic::Ordering::SeqCst);
     *e.session_mono.lock().unwrap() = None;
     let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
     *e.bench.lock().unwrap() = None;
@@ -602,11 +608,8 @@ pub fn tick(app: &AppHandle) {
             if st.j.throttled.len() != n {
                 let _ = journal::save(&st.j);
             }
-            if s.boost_mode == "max_close" {
-                close_bg(&mut st, &procs, &s, &dirs);
-            } else {
-                ease(&mut st, &procs, &s, &dirs);
-            }
+            // Never re-close apps the user intentionally opens via Alt+Tab mid-game; only ease them gently.
+            ease(&mut st, &procs, &s, &dirs);
             // Unplugged during the game.
             if st.j.power.is_some() && !s.battery && !power::ac().0 {
                 if let Some(pw) = st.j.power.take() {
@@ -739,7 +742,7 @@ pub fn run(app: AppHandle) {
                     }
                 }
                 // Closed-loop Adaptive Auto-Pilot tick: measures thermal stability & cooling capacity
-                // and applies safe factory-bounded hardware adjustments when the elevated helper is active.
+                // and applies safe factory-bounded hardware adjustments (NEVER auto-overclocking!).
                 {
                     let s = settings();
                     let e = engine(&app);
@@ -748,21 +751,22 @@ pub fn run(app: AppHandle) {
                         let start = mono.get_or_insert_with(Instant::now);
                         start.elapsed().as_secs()
                     };
-                    let anti_cheat = e
-                        .st
-                        .lock()
-                        .unwrap()
-                        .games
-                        .iter()
-                        .any(|g| hush::hardware::has_anti_cheat(Path::new(&g.exe)));
-                    let caps = hush::gpu::capabilities();
+                    let procs_now = procs::snapshot();
+                    let anti_cheat = hush::hardware::anti_cheat_running(&procs_now)
+                        || e.st
+                            .lock()
+                            .unwrap()
+                            .games
+                            .iter()
+                            .any(|g| hush::hardware::has_anti_cheat(Path::new(&g.exe)));
+                    let caps = e.gpu_caps.get_or_init(hush::gpu::capabilities);
                     let prev_tier = e.autopilot.lock().unwrap().tier();
                     let ap_action = e.autopilot.lock().unwrap().step(
                         elapsed_s,
                         s.smart_mode,
                         &t,
                         anti_cheat,
-                        s.auto_clock_boost,
+                        false,
                         caps.default_power_w.map(|w| w.round() as u32),
                         caps.max_power_w.map(|w| w.round() as u32),
                     );
@@ -780,35 +784,29 @@ pub fn run(app: AppHandle) {
                         hush::autopilot::AutoPilotAction::Hold => {}
                         hush::autopilot::AutoPilotAction::RevertToStock => {
                             let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::RevertAll);
+                            e.hw_helper_touched.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         hush::autopilot::AutoPilotAction::ApplyHardware {
                             power_watts,
                             gpu_fan_pct,
-                            core_offset_mhz,
-                            mem_offset_mhz,
+                            ..
                         } => {
                             if let Some(w) = power_watts {
-                                let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuPower { watts: w });
+                                if hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuPower { watts: w }).is_ok() {
+                                    e.hw_helper_touched.store(true, std::sync::atomic::Ordering::SeqCst);
+                                }
                             }
                             if let Some(pct) = gpu_fan_pct {
-                                let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuFan { pct });
-                            }
-                            if core_offset_mhz != 0 || mem_offset_mhz != 0 {
-                                if let Ok(hush::ipc::HelperResponse::PendingConfirm { .. }) =
-                                    hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuClocks {
-                                        core_mhz: core_offset_mhz,
-                                        mem_mhz: mem_offset_mhz,
-                                    })
-                                {
-                                    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::ConfirmGpuClocks);
+                                if hush::ipc::send_request(&hush::ipc::HelperRequest::SetGpuFan { pct }).is_ok() {
+                                    e.hw_helper_touched.store(true, std::sync::atomic::Ordering::SeqCst);
                                 }
                             }
                         }
                     }
                 }
-                // Driver-crash detection: if GPU tuning is active and NVML reports GPU lost / reset,
-                // cancel the game's GPU profile immediately and revert everything.
-                let gpu_tuned = engine(&app).st.lock().unwrap().j.gpu.is_some();
+                // Driver-crash detection: runs whenever GPU tuning is active (via journal OR via elevated Auto-Pilot helper).
+                let gpu_tuned = engine(&app).st.lock().unwrap().j.gpu.is_some()
+                    || engine(&app).hw_helper_touched.load(std::sync::atomic::Ordering::SeqCst);
                 if gpu_tuned {
                     if let hush::gpu::GpuHealth::DriverCrash(why) = hush::gpu::health_check() {
                         let primary_exe = engine(&app).st.lock().unwrap().games.first().map(|g| g.exe.clone());

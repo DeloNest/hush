@@ -164,6 +164,38 @@ pub fn conflicting_tools(procs: &[Proc]) -> Vec<ConflictTool> {
     out
 }
 
+/// Running process prefixes that indicate an active kernel/system anti-cheat
+/// (catches Valorant Vanguard, Call of Duty Ricochet, FACEIT, EAC, BattlEye, EA AntiCheat
+/// even when the game folder itself has no obvious anti-cheat subfolder).
+const AC_PROC_PREFIXES: &[&str] = &[
+    "vgc",
+    "vgtray",
+    "vgk",
+    "easyanticheat",
+    "eac_",
+    "beservice",
+    "bedaisy",
+    "faceitservice",
+    "faceitclient",
+    "eaanticheat",
+    "atvi-randgrid",
+    "ricochet",
+    "mhyprot",
+    "sguard",
+    "npggsvc",
+    "xigncode",
+    "gameguard",
+    "pnkbstr",
+];
+
+/// Returns true if any known anti-cheat service/process is currently running on the system.
+pub fn anti_cheat_running(procs: &[Proc]) -> bool {
+    procs.iter().any(|p| {
+        let l = p.lname();
+        AC_PROC_PREFIXES.iter().any(|pre| l.starts_with(pre))
+    })
+}
+
 /// Read-only check: returns true if the game's folder (or immediate subdirs) contains known anti-cheat files.
 pub fn has_anti_cheat(game_exe: &Path) -> bool {
     let Some(dir) = game_exe.parent() else { return false };
@@ -229,5 +261,15 @@ mod tests {
         std::fs::write(&exe, b"").unwrap();
         assert!(has_anti_cheat(&exe));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn detects_running_anti_cheat_processes() {
+        let clean = vec![Proc { pid: 1, ppid: 0, name: "spotify.exe".into(), path: None }];
+        assert!(!anti_cheat_running(&clean));
+        for ac in ["vgc.exe", "BEService.exe", "EasyAntiCheat_EOS.exe", "FACEITService.exe", "EAAntiCheat.GameService.exe"] {
+            let list = vec![Proc { pid: 2, ppid: 0, name: ac.into(), path: None }];
+            assert!(anti_cheat_running(&list), "{ac} was not detected");
+        }
     }
 }
