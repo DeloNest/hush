@@ -318,6 +318,12 @@ impl SensorHub {
     }
 }
 
+impl Default for SensorHub {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

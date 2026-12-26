@@ -235,11 +235,49 @@ fn close_bg(st: &mut St, procs: &[Proc], s: &Settings, dirs: &[String]) -> usize
     closed_now
 }
 
+/// Cleanly shuts down idle Windows Subsystem for Android (`VmmemWSA`, often 3–4 GB RAM)
+/// in `max_close` mode using Microsoft's official `WsaClient.exe /shutdown` command.
+fn shutdown_idle_wsa(procs: &[Proc], s: &Settings) -> bool {
+    if s.boost_mode != "max_close" {
+        return false;
+    }
+    if s.keep_running.iter().any(|k| k.eq_ignore_ascii_case("wsaclient.exe") || k.eq_ignore_ascii_case("vmmemwsa")) {
+        return false;
+    }
+    let wsa_running = procs.iter().any(|p| {
+        let l = p.lname();
+        l == "vmmemwsa" || l == "wsaclient.exe"
+    });
+    if !wsa_running {
+        return false;
+    }
+    // Only shut down WSA if no visible Android app window (`WsaClient`) is currently open.
+    let vis = hush::window::visible_window_pids();
+    let user_using_android = procs.iter().any(|p| p.lname() == "wsaclient.exe" && vis.contains(&p.pid));
+    if user_using_android {
+        return false;
+    }
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("WsaClient.exe")
+        .arg("/shutdown")
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .is_ok()
+}
+
 fn ease(st: &mut St, procs: &[Proc], s: &Settings, dirs: &[String]) -> usize {
     if !s.throttle {
         return 0;
     }
-    let allowed = |n: &str| throttle::category_of(n).is_some_and(|c| s.cats.iter().any(|x| x == c)) || s.extra.iter().any(|x| x == n);
+    let broad_max = s.boost_mode == "max_close";
+    let allowed = |n: &str| {
+        if s.keep_running.iter().any(|k| k.eq_ignore_ascii_case(n)) {
+            return false;
+        }
+        broad_max
+            || throttle::category_of(n).is_some_and(|c| s.cats.iter().any(|x| x == c))
+            || s.extra.iter().any(|x| x == n)
+    };
     let mut fresh = vec![];
     for p in procs {
         if st.failed.contains(&p.pid) || st.j.throttled.iter().any(|e| e.pid == p.pid) || !allowed(&p.lname()) {
@@ -340,8 +378,11 @@ fn start(app: &AppHandle, st: &mut St, procs: &[Proc], s: &Settings, dirs: &[Str
             Err(e) => log(app, "warn", &format!("لم نغيّر وضع الطاقة: {e}")),
         }
     }
-    // One-shot graceful close at session start in Max mode; any apps that stayed open (or have unsaved work) are gently throttled.
+    // One-shot graceful close at session start in Max mode + clean shutdown of idle WSA (frees ~3.5 GB RAM).
     let closed_n = close_bg(st, procs, s, dirs);
+    if shutdown_idle_wsa(procs, s) {
+        log(app, "info", "أوقفنا محاكي أندرويد في الخلفية (WSA) بأمان لتحرير الذاكرة أثناء اللعب.");
+    }
     let n = if profile.throttle_bg { ease(st, procs, s, dirs) } else { 0 };
     // Hard anti-cheat safety: NEVER open a handle to a game process if ANY anti-cheat is detected in folder OR running in Windows!
     let ac_active = profile.monitor_only || hush::hardware::anti_cheat_running(procs);
@@ -481,8 +522,11 @@ pub fn apply_live_mode(app: &AppHandle) {
     st.failed.clear();
     if s.boost_mode == "max_close" {
         let c = close_bg(&mut st, &procs, &s, &dirs);
-        if c > 0 {
-            log(app, "ok", &format!("تم الترقية للوضع الأقصى أثناء اللعب: أُغلق {c} تطبيقاً في الخلفية."));
+        let wsa = shutdown_idle_wsa(&procs, &s);
+        let n = ease(&mut st, &procs, &s, &dirs);
+        if c > 0 || n > 0 || wsa {
+            let extra_wsa = if wsa { " وأُوقف محاكي أندرويد (WSA)" } else { "" };
+            log(app, "ok", &format!("تم الترقية للوضع الأقصى أثناء اللعب: أُغلق {c} تطبيقاً وخُففت {n} عملية بالخلفية{extra_wsa}."));
         }
     } else {
         let n = ease(&mut st, &procs, &s, &dirs);
@@ -538,13 +582,15 @@ pub fn emergency_revert(app: &AppHandle, why: &str) {
     changed(app);
 }
 
-/// Called on quit: never leave Windows boosted.
+/// Called on quit or before auto-update: never leave Windows boosted or `--hw-helper` locking the exe.
 pub fn shutdown(app: &AppHandle) {
     let e = engine(app);
     let mut st = e.st.lock().unwrap();
     if st.j.active {
         stop(app, &mut st, "أُغلق Hush، فأنهينا وضع اللعب");
     }
+    drop(st);
+    let _ = hush::ipc::send_request(&hush::ipc::HelperRequest::Shutdown);
 }
 
 fn changed(app: &AppHandle) {

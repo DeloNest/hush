@@ -1050,17 +1050,6 @@ fn hw_probe() -> hush::ipc::HardwareProbeReport {
 }
 
 #[tauri::command(async)]
-fn reveal(path: String) -> Res<()> {
-    let p = PathBuf::from(&path);
-    if !p.exists() {
-        return Err("المسار غير موجود.".into());
-    }
-    let explorer = PathBuf::from(std::env::var_os("SystemRoot").ok_or("SystemRoot")?).join("explorer.exe");
-    Command::new(explorer).arg(&p).spawn().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-#[tauri::command(async)]
 fn boost_tools_status() -> BoostToolsStatus {
     let tools_dir = appdir()
         .map(|d| {
@@ -1316,7 +1305,7 @@ fn main() {
         .manage(IconCache(Mutex::new(Default::default())))
         .manage(SensorsState(Mutex::new(hush::sensors::SensorHub::new())))
         .invoke_handler(tauri::generate_handler![
-            snapshot, boost, running_apps, set_boost_mode, prog_icon, games, game_add, game_play, game_art, game_set_art, game_hide, game_reveal, game_remove, fan_headers_get, fan_headers_save, hw_restore_board_fans, hw_helper_start, hw_helper_status, hw_set_gpu_power, hw_set_gpu_fan, hw_restore_gpu_fan, hw_set_gpu_clocks, hw_confirm_gpu_clocks, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, reveal, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
+            snapshot, boost, running_apps, set_boost_mode, prog_icon, games, game_add, game_play, game_art, game_set_art, game_hide, game_reveal, game_remove, fan_headers_get, fan_headers_save, hw_restore_board_fans, hw_helper_start, hw_helper_status, hw_set_gpu_power, hw_set_gpu_fan, hw_restore_gpu_fan, hw_set_gpu_clocks, hw_confirm_gpu_clocks, hw_probe, boost_tools_status, gpu_capabilities, settings_advice, ab_evaluate, game_profile_get, game_profile_set, suggestion, tweaks_list, tweak_set, tweaks_restore, revert_all, diagnose, categories, open_page, events, save_settings, clean_status, clean_run, live_telemetry, update::update_check, update::update_install
         ])
         .setup(|app| {
             let h = app.handle().clone();

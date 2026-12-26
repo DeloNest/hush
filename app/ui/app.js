@@ -102,6 +102,14 @@ function updateCard() {
   return el("div", { class: "card" }, row(ic("sync", "ic cacc", true), "يتوفر تحديث: Hush " + u.version, u.notes.split("\n")[0] || null,
     btn("p", "sync", "تحديث", async () => { if (await ask("تحديث Hush؟", "سيُغلق Hush ويعود بعد التثبيت.\n\n" + u.notes, "تحديث")) call("update_install"); }, { disabled: u.busy })), u.busy && el("div", { class: "prog" }));
 }
+function mins(since) {
+  const m = Math.max(0, Math.floor((Date.now() / 1000 - (since || 0)) / 60));
+  if (m < 1) return "بدأ للتو";
+  if (m === 1) return "منذ دقيقة";
+  if (m === 2) return "منذ دقيقتين";
+  if (m <= 10) return `منذ ${m} دقائق`;
+  return `منذ ${m} دقيقة`;
+}
 function hero() {
   const a = S.active;
   const curMode = S.settings.boost_mode || "default";
@@ -973,7 +981,11 @@ async function refresh(full) {
     return;
   }
   nav();
-  $("page").replaceChildren(...pages[page][2]().flat().filter(Boolean));
+  try {
+    $("page").replaceChildren(...pages[page][2]().flat().filter(Boolean));
+  } catch (e) {
+    $("page").replaceChildren(el("div", { class: "card row" }, ic("bad", "ic cbad", true), el("div", { class: "grow" }, "حدث خطأ غير متوقع في عرض الصفحة: " + e)));
+  }
 }
 
 const cap = (g, t, f, c = "") => el("button", { class: "cap " + c, title: t, "aria-label": t, tabIndex: -1, onclick: f }, ic(g));

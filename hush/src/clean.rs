@@ -156,7 +156,7 @@ pub fn clean_bin_older(days: u64) -> Size {
                 let size = u64::from_le_bytes(b[8..16].try_into().unwrap_or_default());
                 let ft = u64::from_le_bytes(b[16..24].try_into().unwrap_or_default());
                 // FILETIME counts 100 ns steps since 1601.
-                let Some(deleted) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ft.saturating_sub(116_444_736_000_000_000) * 100)) else { continue };
+                let Some(deleted) = SystemTime::UNIX_EPOCH.checked_add(Duration::from_nanos(ft.saturating_sub(116_444_736_000_000_000).saturating_mul(100))) else { continue };
                 if deleted > cutoff {
                     continue;
                 }

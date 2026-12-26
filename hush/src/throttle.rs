@@ -85,7 +85,7 @@ fn set_io(h: &Handle, v: u32) -> bool {
 }
 fn get_mem(h: &Handle) -> Option<u32> {
     let mut m = MEMORY_PRIORITY_INFORMATION { MemoryPriority: 0 };
-    (unsafe { GetProcessInformation(h.raw(), ProcessMemoryPriority, &mut m as *mut _ as *mut c_void, size_of::<MEMORY_PRIORITY_INFORMATION>() as u32) } != 0).then_some(m.MemoryPriority as u32)
+    (unsafe { GetProcessInformation(h.raw(), ProcessMemoryPriority, &mut m as *mut _ as *mut c_void, size_of::<MEMORY_PRIORITY_INFORMATION>() as u32) } != 0).then_some(m.MemoryPriority)
 }
 fn set_mem(h: &Handle, v: u32) -> bool {
     let m = MEMORY_PRIORITY_INFORMATION { MemoryPriority: v as _ };
